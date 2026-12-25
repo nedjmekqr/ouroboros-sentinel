@@ -1,0 +1,31 @@
+services:
+  ouroboros-sentinel:
+    build: .
+    container_name: ouroboros-sentinel
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      OUROBOROS_ENV: production
+      OUROBOROS_HOST: 0.0.0.0
+      OUROBOROS_PORT: "8000"
+      OUROBOROS_LEDGER_DB: /var/lib/ouroboros-sentinel/ledger.db
+    volumes:
+      - ouroboros_ledger:/var/lib/ouroboros-sentinel
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+
+volumes:
+  ouroboros_ledger:
