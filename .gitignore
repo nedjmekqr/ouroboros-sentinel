@@ -1,11 +1,25 @@
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-.venv/
-venv/
+*.egg-info/
 dist/
 build/
-*.egg-info/
+.venv/
+venv/
+
+# Secrets & Local State
 .env
-*.log
-.pytest_cache/
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Private Internal Sales & Operations Dossiers
+docs/CEO_GROWTH_PLAYBOOK.md
+docs/LAUNCH_KIT_10X.md
+reports/wave*_outbound_dossier.md
