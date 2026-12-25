@@ -30,26 +30,17 @@ Zero-dependency **Base Mainnet (Chain ID 8453)** Security Oracle, deterministic 
 
 Every audit emits a signed **EIP-712 `AuditAttestation`** envelope with a monotonic nonce, SHA-256 diff hash, security grade (`A+`–`F`), and live SVG README badge.
 
-## 1-Minute MCP Server Setup (Cursor / Claude Code / Antigravity)
+## 5-Second Zero-Install Remote MCP Setup (Claude Code / Cursor / Antigravity)
 
-Run the zero-dependency stdio MCP server locally:
+Connect directly to the hosted Cloudflare Edge MCP server (**no `git clone`, no `pip install`**):
 
-```json
-{
-  "mcpServers": {
-    "ouroboros-sentinel": {
-      "command": "python",
-      "args": ["-m", "ouroboros_sentinel.mcp_server"],
-      "env": {
-        "PYTHONPATH": "src",
-        "OUROBOROS_EDGE_URL": "https://sentinel.ouroboros-sentinel.workers.dev"
-      }
-    }
-  }
-}
+```bash
+claude mcp add --transport http ouroboros https://sentinel.ouroboros-sentinel.workers.dev/mcp
 ```
 
-Tools exposed: `audit_python_code`, `scan_github_pr`, `check_repo_reputation`, and `x402_paid_audit`. See [docs/MCP_AND_X402_INTEGRATION.md](docs/MCP_AND_X402_INTEGRATION.md) for full details.
+Or add the remote URL to Cursor / Antigravity MCP config (`https://sentinel.ouroboros-sentinel.workers.dev/mcp`). Local stdio fallback is also available via `python -m ouroboros_sentinel.mcp_server` (see `server.json` and [docs/MCP_AND_X402_INTEGRATION.md](docs/MCP_AND_X402_INTEGRATION.md)).
+
+Tools exposed (6): `audit_python_code`, `scan_github_pr`, `check_repo_reputation`, `verify_before_install`, `pin_mcp_manifest` (Cryptographic MCP Rug-Pull Firewall), and `x402_paid_audit`.
 
 ## HTTP 402 (`x402`) Machine-Payable Base USDC Oracle
 

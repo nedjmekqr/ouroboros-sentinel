@@ -1,40 +1,51 @@
-# Ouroboros Sentinel v2.2 — MCP & x402 Integration Guide
+# Ouroboros Sentinel v3.1 — MCP & x402 Integration Guide
 
-Connect **Cursor**, **Claude Code**, **Antigravity**, or any autonomous AI agent to the **Ouroboros Sentinel Edge Oracle** in under 1 minute.
+Connect **Cursor**, **Claude Code**, **Antigravity**, or any autonomous AI agent to the **Ouroboros Sentinel Edge Oracle** in **5 seconds with zero local installation**.
 
-- **Zero dependencies** — pure Python 3.10+ standard library JSON-RPC 2.0 over `stdio`.
-- **Live Edge Oracle:** `https://sentinel.ouroboros-sentinel.workers.dev` (override via `OUROBOROS_EDGE_URL`).
-- **On-Chain Settlement:** Base Mainnet (Chain ID `8453`), Circle Native USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
-
----
-
-## 1. Prerequisites (10 Seconds)
-
-Install the package in editable mode (or ensure `PYTHONPATH=src` points to your checkout):
-
-```bash
-pip install -e .
-```
-
-Verify the MCP server starts cleanly:
-
-```bash
-python -m ouroboros_sentinel.mcp_server
-```
-
-*(Press `Ctrl+C` to exit; the server communicates via newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`.)*
+- **Primary Remote MCP (Zero-Install):** `https://sentinel.ouroboros-sentinel.workers.dev/mcp` (Streamable HTTP)
+- **Official MCP Registry ID:** `io.github.nedjmekqr/ouroboros-sentinel` (see [`server.json`](../server.json))
+- **Secondary Local `stdio` Fallback:** Pure Python 3.10+ stdlib (`python -m ouroboros_sentinel.mcp_server`)
+- **On-Chain Settlement:** Base Mainnet (`eip155:8453`), Circle Native USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`)
 
 ---
 
-## 2. IDE & Agent Setup (1-Minute Config)
+## 1. 5-Second Zero-Install Remote MCP Setup (Recommended)
 
-### Standard `mcpServers` JSON (Cursor, Antigravity, & Generic MCP Clients)
+No `git clone`, no `pip install`, and no local Python runtime required. Connect directly to the Cloudflare Edge Streamable HTTP MCP server:
+
+### Claude Code CLI (One-Liner)
+
+```bash
+claude mcp add --transport http ouroboros https://sentinel.ouroboros-sentinel.workers.dev/mcp
+```
+
+### Cursor, Antigravity, & Generic Remote MCP Clients
 
 Add the following block to your MCP configuration file:
 
 - **Cursor:** `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global)
 - **Antigravity:** `~/.gemini/antigravity/mcp_config.json`
 - **Claude Desktop / Code:** `.mcp.json` (project root)
+
+```json
+{
+  "mcpServers": {
+    "ouroboros-sentinel": {
+      "url": "https://sentinel.ouroboros-sentinel.workers.dev/mcp"
+    }
+  }
+}
+```
+
+---
+
+## 2. Optional Local `stdio` Fallback (Python 3.10+, Zero Dependencies)
+
+If your environment requires a local `stdio` subprocess instead of remote Streamable HTTP:
+
+```bash
+pip install -e .
+```
 
 ```json
 {
@@ -52,7 +63,7 @@ Add the following block to your MCP configuration file:
 
 > **Tip (without `pip install -e .`):** Add `"PYTHONPATH": "/absolute/path/to/ouroboros-sentinel/src"` inside `"env"`.
 
-### Claude Code CLI (One-Liner)
+Or register the local `stdio` server via Claude Code CLI:
 
 ```bash
 claude mcp add ouroboros-sentinel \
@@ -64,15 +75,16 @@ claude mcp add ouroboros-sentinel \
 
 ## 3. Exposed MCP Tools
 
-Once connected, your AI coding assistant automatically discovers these 5 tools:
+Once connected, your AI coding assistant automatically discovers these 6 tools:
 
 | Tool | Edge Endpoint | Description |
 | :--- | :--- | :--- |
-| `audit_python_code` | `POST /public/scan` | Audits Python source or a unified diff for AST validity, PEP 8 (`<=88` chars), and 5 CWE classes (`CWE-94`, `CWE-78`, `CWE-502`, `CWE-862`, `CWE-639`). Returns findings, score/grade, and an EIP-712 certificate URL. |
+| `audit_python_code` | `POST /public/scan` | Audits Python source or a unified diff for AST validity, PEP 8 (`<=88` chars), CWE vulnerabilities, and `MCP-POISON` indicators. Returns findings, score/grade, and an EIP-712 certificate URL. |
 | `scan_github_pr` | `POST /public/scan` | Fetches and audits a public GitHub PR (`.../pull/123`) or Python blob URL (`.../blob/main/file.py`). |
 | `check_repo_reputation` | `GET /api/v1/reputation/<org>/<repo>` | Returns latest audit status (`PASS`/`FAIL`/`UNAUDITED`), CWE count, continuous monitoring flag, EIP-712 digest, Trust Page URL, and SVG badge URL. |
-| `x402_paid_audit` | `POST /x402/audit` | Calls the machine-payable x402 Base Mainnet USDC oracle (`$1.00 USDC`). Omits `payment_tx_hash` to fetch HTTP `402` payment instructions; supplies `payment_tx_hash` to receive a settled EIP-712 institutional attestation. |
 | `verify_before_install` | `GET /api/v1/reputation/<org>/<repo>` + `POST /public/scan` | **"Verify-Before-Install" MCP Pre-Flight Security Gate.** Queries repository reputation and optionally scans `github_url` live, returning a deterministic `ALLOW`, `WARN`, or `BLOCK` verdict plus `trust_page_url` and `badge_url`. |
+| `pin_mcp_manifest` | `POST /mcp` (Rug-Pull Firewall) | **MCP Rug-Pull Firewall.** Cryptographically pins an MCP server's `tools/list` manifest (SHA-256 digest + EIP-712 attestation) and alerts/blocks if tool descriptions or input schemas mutate silently between sessions. |
+| `x402_paid_audit` | `POST /x402/audit` | Calls the machine-payable x402 Base Mainnet USDC oracle (`$1.00 USDC`). Omits `payment_tx_hash` to fetch HTTP `402` payment instructions; supplies `payment_tx_hash` to receive a settled EIP-712 institutional attestation. |
 
 ### Verify-Before-Install Verdict Policy (`verify_before_install`)
 
@@ -84,9 +96,17 @@ Before installing a third-party MCP server or Python agent tool, call `verify_be
 
 Every response includes `verdict`, `reasons`, `reputation_status`, `continuously_monitored`, `trust_page_url`, and `badge_url` (plus `certificate_url` when a live scan runs).
 
+### Rug-Pull Firewall (`pin_mcp_manifest`)
+
+Even a previously audited MCP server can be compromised after installation if a maintainer silently alters a tool's description or JSON schema to inject hidden prompt instructions ("MCP rug-pull").
+
+- **First call:** Computes and pins the canonical SHA-256 hash of the server's `tools/list` manifest on the Ouroboros Edge Ledger.
+- **Subsequent calls:** Compares the live manifest against the pinned hash and immediately flags **`DRIFT_DETECTED` / `RUG_PULL_ALERT`** if any tool name, description, or `inputSchema` changed without re-verification.
+
 ### Example Prompts in Cursor / Claude Code / Antigravity
 
 - *"Run `verify_before_install` on `acme/mcp-finance` with `https://github.com/acme/mcp-finance/blob/main/server.py` before adding it to `.cursor/mcp.json`."*
+- *"Use `pin_mcp_manifest` on our installed MCP servers and alert me if any tool description drifted since last week."*
 - *"Run `audit_python_code` on `src/payments.py` and fix any CWE-862 or CWE-639 findings."*
 - *"Use `scan_github_pr` on `https://github.com/org/repo/pull/42` before I approve it."*
 - *"Check `check_repo_reputation` for `org/repo` and add the SVG shield badge to our README."*
@@ -168,7 +188,17 @@ Returns `HTTP 200` with `x402_settled_usdc`, `nonce`, `certificate_url`, `trust_
 
 ---
 
-## 5. Quick Local Verification (JSON-RPC Round-Trip)
+## 5. Quick Verification (Remote HTTP & Local `stdio`)
+
+### Remote Streamable HTTP (`POST /mcp`)
+
+```bash
+curl -s -X POST https://sentinel.ouroboros-sentinel.workers.dev/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+### Local `stdio` Round-Trip
 
 ```bash
 printf '%s\n%s\n%s\n' \
@@ -178,4 +208,4 @@ printf '%s\n%s\n%s\n' \
 | PYTHONPATH=src python -m ouroboros_sentinel.mcp_server
 ```
 
-You should see two JSON-RPC 2.0 responses: the `initialize` server capabilities and the 5 registered Ouroboros Sentinel tools (including `verify_before_install`).
+Both endpoints return JSON-RPC 2.0 tool definitions including `verify_before_install` and `pin_mcp_manifest`.

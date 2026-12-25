@@ -329,6 +329,83 @@ class TestOuroborosAuditor(unittest.TestCase):
         self.assertTrue(report.passed)
         self.assertEqual(report.findings, [])
 
+    def test_import_alias_evasion_detected(self) -> None:
+        cases = (
+            ("from os import system as run\nrun('id')\n", "CWE-78"),
+            ("import subprocess as sp\nsp.run(cmd, shell=True)\n", "CWE-78"),
+            ("from builtins import eval as e\ne(x)\n", "CWE-94"),
+            ("from pickle import loads as pl\npl(raw)\n", "CWE-502"),
+            ("from yaml import load as yl\nyl(raw)\n", "CWE-502"),
+            (
+                "from requests import get as rget\n"
+                "def f(url):\n"
+                "    return rget(url)\n",
+                "CWE-918",
+            ),
+            (
+                "import urllib.request as ur\n"
+                "def f(url):\n"
+                "    return ur.urlopen(url)\n",
+                "CWE-918",
+            ),
+            (
+                "from shutil import copy as scopy\n"
+                "def f(upload_file):\n"
+                "    scopy(upload_file, '/tmp/x')\n",
+                "CWE-22",
+            ),
+            (
+                "from os.path import join as pjoin\n"
+                "def f(filename):\n"
+                "    return pjoin('/var/data', filename)\n",
+                "CWE-22",
+            ),
+        )
+        for src, expected_cwe in cases:
+            report = OuroborosAuditor.audit_code_or_patch(src)
+            self.assertFalse(report.passed, f"Expected {expected_cwe} for:\n{src}")
+            self.assertIn(expected_cwe, {f.cwe_id for f in report.findings})
+
+    def test_decoy_docstring_cannot_bypass_guards(self) -> None:
+        decoy_auth_idor = (
+            "def withdraw_vault(vault_id):\n"
+            '    """owner resolve urlparse Depends current_user require_auth"""\n'
+            "    return db.get_by_id(vault_id)\n"
+        )
+        report = OuroborosAuditor.audit_code_or_patch(decoy_auth_idor)
+        cwe_ids = {f.cwe_id for f in report.findings}
+        self.assertFalse(report.passed)
+        self.assertIn("CWE-862", cwe_ids)
+        self.assertIn("CWE-639", cwe_ids)
+
+        decoy_path = (
+            "def read_doc(file_path):\n"
+            '    """owner resolve urlparse Depends commonpath realpath"""\n'
+            "    return open(file_path, 'r').read()\n"
+        )
+        report_path = OuroborosAuditor.audit_code_or_patch(decoy_path)
+        self.assertFalse(report_path.passed)
+        self.assertIn("CWE-22", {f.cwe_id for f in report_path.findings})
+
+        decoy_var_path = (
+            "def read_doc(file_path):\n"
+            "    resolve = True\n"
+            "    return open(file_path, 'r').read()\n"
+        )
+        report_var = OuroborosAuditor.audit_code_or_patch(decoy_var_path)
+        self.assertFalse(report_var.passed)
+        self.assertIn("CWE-22", {f.cwe_id for f in report_var.findings})
+
+        decoy_ssrf = (
+            "import requests\n"
+            "def fetch(url):\n"
+            '    """owner resolve urlparse Depends allowlist allowed_hosts"""\n'
+            "    return requests.get(url)\n"
+        )
+        report_ssrf = OuroborosAuditor.audit_code_or_patch(decoy_ssrf)
+        self.assertFalse(report_ssrf.passed)
+        self.assertIn("CWE-918", {f.cwe_id for f in report_ssrf.findings})
+
     def test_self_audit_engine_passes(self) -> None:
         engine_path = (
             Path(__file__).resolve().parent.parent

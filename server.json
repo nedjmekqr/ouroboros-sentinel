@@ -1,0 +1,100 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.nedjmekqr/ouroboros-sentinel",
+  "title": "Ouroboros Sentinel",
+  "description": "Zero-install MCP security oracle, AST/CWE & MCP-POISON auditor, Verify-Before-Install pre-flight gate, Rug-Pull Firewall, and x402 Base Mainnet USDC attestation server.",
+  "version": "3.1.0",
+  "websiteUrl": "https://sentinel.ouroboros-sentinel.workers.dev",
+  "repository": {
+    "url": "https://github.com/nedjmekqr/ouroboros-sentinel",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://sentinel.ouroboros-sentinel.workers.dev/mcp"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "ouroboros-sentinel",
+      "version": "3.1.0",
+      "runtimeHint": "python",
+      "runtimeArguments": [
+        {
+          "type": "positional",
+          "value": "-m"
+        },
+        {
+          "type": "positional",
+          "value": "ouroboros_sentinel.mcp_server"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OUROBOROS_EDGE_URL",
+          "description": "Base URL of the Ouroboros Sentinel Cloudflare Edge Oracle.",
+          "isRequired": false,
+          "default": "https://sentinel.ouroboros-sentinel.workers.dev"
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.github.nedjmekqr/ouroboros-sentinel": {
+      "tools": [
+        {
+          "name": "audit_python_code",
+          "description": "Audit Python source code or a unified diff for AST validity, PEP 8 (<=88 chars), CWE vulnerabilities, and MCP-POISON indicators; returns EIP-712 certificate."
+        },
+        {
+          "name": "scan_github_pr",
+          "description": "Fetch and audit a public GitHub Pull Request or Python file URL via the Cloudflare Edge Oracle."
+        },
+        {
+          "name": "check_repo_reputation",
+          "description": "Query a repository's latest audit status, CWE count, continuous monitoring flag, EIP-712 digest, Trust Page URL, and SVG badge URL."
+        },
+        {
+          "name": "verify_before_install",
+          "description": "Verify-Before-Install MCP pre-flight security gate returning a structured ALLOW, WARN, or BLOCK verdict with Trust Page and SVG badge URLs."
+        },
+        {
+          "name": "x402_paid_audit",
+          "description": "Call the machine-payable x402 Base Mainnet (eip155:8453) USDC Security Oracle ($1.00 USDC) for a settled EIP-712 institutional attestation."
+        },
+        {
+          "name": "pin_mcp_manifest",
+          "description": "MCP Rug-Pull Firewall: cryptographically pin an MCP server's tools/list manifest SHA-256 hash and detect unauthorized schema or description drift."
+        }
+      ],
+      "x402": {
+        "version": "2.0",
+        "discoveryUrl": "https://sentinel.ouroboros-sentinel.workers.dev/.well-known/x402",
+        "network": "eip155:8453",
+        "chainId": 8453,
+        "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "symbol": "USDC",
+        "payTo": "0x525f743991Ec6de052e3A4706Dc2C138795c513f",
+        "endpoints": [
+          {
+            "method": "POST",
+            "path": "/x402/mcp-check",
+            "priceUsdc": "0.02",
+            "description": "Verify-Before-Install MCP pre-flight security check."
+          },
+          {
+            "method": "POST",
+            "path": "/x402/audit",
+            "priceUsdc": "1.00",
+            "description": "Full institutional AST/CWE audit with EIP-712 oracle attestation."
+          }
+        ]
+      }
+    }
+  }
+}

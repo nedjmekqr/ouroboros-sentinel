@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Set
 
 from ..config import PEP8_MAX_LINE_LENGTH
 from ..models import AuditFinding, AuditReport
@@ -212,13 +212,14 @@ class OuroborosAuditor:
                 patch_sha256=patch_sha,
             )
 
-        cls._inspect_ssrf_scope(tree, clean_source, "<module>", findings)
+        alias_map = cls._build_import_alias_map(tree)
+        cls._inspect_ssrf_scope(tree, "<module>", findings, alias_map)
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                cls._inspect_function_node(node, findings)
+                cls._inspect_function_node(node, findings, alias_map)
             elif isinstance(node, ast.Call):
-                cls._inspect_call_node(node, findings)
+                cls._inspect_call_node(node, findings, alias_map)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 cls._inspect_assignment_node(node, findings)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -249,18 +250,123 @@ class OuroborosAuditor:
         return ".".join(parts)
 
     @classmethod
-    def _iter_direct_calls(cls, root: ast.AST) -> List[ast.Call]:
-        calls: List[ast.Call] = []
-        stack: List[ast.AST] = list(ast.iter_child_nodes(root))
+    def _build_import_alias_map(cls, tree: ast.AST) -> Dict[str, str]:
+        alias_map: Dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    alias_map[local] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    canonical = f"{module}.{alias.name}" if module else alias.name
+                    alias_map[local] = canonical
+        return alias_map
+
+    @classmethod
+    def _resolve_dotted_name(
+        cls,
+        dotted: str,
+        alias_map: Dict[str, str],
+    ) -> str:
+        if not dotted or not alias_map:
+            return dotted
+        parts = dotted.split(".")
+        for i in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:i])
+            if prefix in alias_map:
+                resolved_prefix = alias_map[prefix]
+                rest = parts[i:]
+                return (
+                    f"{resolved_prefix}.{'.'.join(rest)}"
+                    if rest
+                    else resolved_prefix
+                )
+        return dotted
+
+    @classmethod
+    def _strip_docstring_stmts(cls, body: Sequence[ast.stmt]) -> List[ast.stmt]:
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            return list(body[1:])
+        return list(body)
+
+    @classmethod
+    def _iter_direct_nodes(
+        cls,
+        roots: Sequence[ast.AST],
+    ) -> List[ast.AST]:
+        nodes: List[ast.AST] = []
+        stack: List[ast.AST] = list(roots)
         while stack:
             node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            if isinstance(node, ast.Call):
-                calls.append(node)
+            nodes.append(node)
             stack.extend(ast.iter_child_nodes(node))
+        return nodes
+
+    @classmethod
+    def _iter_direct_calls(
+        cls,
+        roots: Sequence[ast.AST],
+    ) -> List[ast.Call]:
+        calls = [
+            node
+            for node in cls._iter_direct_nodes(roots)
+            if isinstance(node, ast.Call)
+        ]
         calls.sort(key=lambda n: getattr(n, "lineno", 0))
         return calls
+
+    @classmethod
+    def _collect_ast_symbols(
+        cls,
+        roots: Sequence[ast.AST],
+        alias_map: Dict[str, str],
+    ) -> Set[str]:
+        symbols: Set[str] = set()
+        for node in cls._iter_direct_nodes(roots):
+            if isinstance(node, ast.Name):
+                symbols.add(node.id)
+                if node.id in alias_map:
+                    resolved = alias_map[node.id]
+                    symbols.add(resolved)
+                    symbols.add(resolved.rsplit(".", 1)[-1])
+            elif isinstance(node, ast.Attribute):
+                symbols.add(node.attr)
+            elif isinstance(node, ast.Call):
+                raw = cls._call_dotted_name(node.func)
+                if raw:
+                    resolved = cls._resolve_dotted_name(raw, alias_map)
+                    symbols.add(resolved)
+                    symbols.add(resolved.rsplit(".", 1)[-1])
+        return symbols
+
+    @classmethod
+    def _collect_call_names(
+        cls,
+        roots: Sequence[ast.AST],
+        alias_map: Dict[str, str],
+    ) -> Set[str]:
+        names: Set[str] = set()
+        for call in cls._iter_direct_calls(roots):
+            if isinstance(call.func, ast.Attribute):
+                names.add(call.func.attr)
+            raw = cls._call_dotted_name(call.func)
+            if raw:
+                resolved = cls._resolve_dotted_name(raw, alias_map)
+                names.add(resolved)
+                names.add(resolved.rsplit(".", 1)[-1])
+        return names
 
     @classmethod
     def _extract_ssrf_url_arg(
@@ -285,15 +391,18 @@ class OuroborosAuditor:
     @classmethod
     def _inspect_ssrf_scope(
         cls,
-        scope_node: ast.AST,
-        scope_source: str,
+        scope_node: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef,
         scope_name: str,
         findings: List[AuditFinding],
+        alias_map: Dict[str, str],
     ) -> None:
-        if any(tok in scope_source for tok in cls.SSRF_VALIDATION_TOKENS):
+        stmts = cls._strip_docstring_stmts(scope_node.body)
+        scope_symbols = cls._collect_ast_symbols(stmts, alias_map)
+        if any(tok in scope_symbols for tok in cls.SSRF_VALIDATION_TOKENS):
             return
-        for sub in cls._iter_direct_calls(scope_node):
-            dotted = cls._call_dotted_name(sub.func)
+        for sub in cls._iter_direct_calls(stmts):
+            raw_dotted = cls._call_dotted_name(sub.func)
+            dotted = cls._resolve_dotted_name(raw_dotted, alias_map)
             if dotted not in cls.SSRF_SINKS:
                 continue
             url_arg = cls._extract_ssrf_url_arg(dotted, sub)
@@ -320,24 +429,38 @@ class OuroborosAuditor:
         cls,
         fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
         findings: List[AuditFinding],
+        alias_map: Dict[str, str],
     ) -> None:
         decorator_source = " ".join(ast.unparse(d) for d in fn_node.decorator_list)
-        body_source = ast.unparse(fn_node)
+        body_stmts = cls._strip_docstring_stmts(fn_node.body)
         all_args = (
             list(fn_node.args.posonlyargs)
             + list(fn_node.args.args)
             + list(fn_node.args.kwonlyargs)
         )
         arg_names = {arg.arg for arg in all_args}
+        default_exprs: List[ast.AST] = [
+            d for d in fn_node.args.defaults if d is not None
+        ] + [d for d in fn_node.args.kw_defaults if d is not None]
+
+        decorator_symbols = cls._collect_ast_symbols(
+            fn_node.decorator_list, alias_map
+        )
+        default_symbols = cls._collect_ast_symbols(default_exprs, alias_map)
+        body_symbols = cls._collect_ast_symbols(body_stmts, alias_map)
+        guard_symbols = decorator_symbols | default_symbols | body_symbols | arg_names
 
         has_auth_guard = any(
-            tok in decorator_source or tok in body_source
-            for tok in cls.AUTH_IDENTIFIERS
+            tok in guard_symbols for tok in cls.AUTH_IDENTIFIERS
         )
 
-        is_mutating_route = any(
-            f".{m}(" in decorator_source.lower() for m in cls.MUTATING_HTTP_METHODS
-        ) or fn_node.name.startswith(
+        is_mutating_decorator = any(
+            isinstance(dec, ast.Call)
+            and isinstance(dec.func, ast.Attribute)
+            and dec.func.attr.lower() in cls.MUTATING_HTTP_METHODS
+            for dec in fn_node.decorator_list
+        )
+        is_mutating_route = is_mutating_decorator or fn_node.name.startswith(
             ("delete_", "transfer_", "withdraw_", "update_")
         )
         is_public_endpoint = fn_node.name.lower() in cls.PUBLIC_ENDPOINT_NAMES
@@ -360,30 +483,32 @@ class OuroborosAuditor:
             a for a in arg_names if a.endswith("_id") or a in cls.USER_KEY_NAMES
         }
         if user_key_args:
-            for sub in ast.walk(fn_node):
-                if not isinstance(sub, ast.Call):
-                    continue
-                call_str = ast.unparse(sub)
-                if any(sink in call_str for sink in cls.DIRECT_LOOKUP_SINKS):
-                    if (
-                        "owner" not in body_source
-                        and "current_user" not in body_source
-                    ):
-                        findings.append(
-                            AuditFinding(
-                                cwe_id="CWE-639",
-                                severity="HIGH",
-                                lineno=getattr(sub, "lineno", fn_node.lineno),
-                                symbol=fn_node.name,
-                                message=(
-                                    "Authorization Bypass Through User-Controlled "
-                                    f"Key (CWE-639) in '{fn_node.name}': direct "
-                                    f"lookup on {sorted(user_key_args)} without "
-                                    "ownership check."
-                                ),
-                            )
+            has_ownership_check = any(
+                "owner" in sym.lower() or sym == "current_user"
+                for sym in body_symbols
+            )
+            for sub in cls._iter_direct_calls(body_stmts):
+                func_name = (
+                    sub.func.attr
+                    if isinstance(sub.func, ast.Attribute)
+                    else (sub.func.id if isinstance(sub.func, ast.Name) else "")
+                )
+                if func_name in cls.DIRECT_LOOKUP_SINKS and not has_ownership_check:
+                    findings.append(
+                        AuditFinding(
+                            cwe_id="CWE-639",
+                            severity="HIGH",
+                            lineno=getattr(sub, "lineno", fn_node.lineno),
+                            symbol=fn_node.name,
+                            message=(
+                                "Authorization Bypass Through User-Controlled "
+                                f"Key (CWE-639) in '{fn_node.name}': direct "
+                                f"lookup on {sorted(user_key_args)} without "
+                                "ownership check."
+                            ),
                         )
-                        break
+                    )
+                    break
 
         path_args = {
             a
@@ -391,11 +516,14 @@ class OuroborosAuditor:
             if a.lower() in cls.PATH_PARAM_NAMES
             or a.lower().endswith(("_path", "_file"))
         }
-        if path_args and not any(
-            tok in body_source for tok in cls.PATH_CONTAINMENT_TOKENS
-        ):
-            for sub in cls._iter_direct_calls(fn_node):
-                dotted = cls._call_dotted_name(sub.func)
+        body_call_names = cls._collect_call_names(body_stmts, alias_map)
+        has_path_containment = any(
+            tok in body_call_names for tok in cls.PATH_CONTAINMENT_TOKENS
+        )
+        if path_args and not has_path_containment:
+            for sub in cls._iter_direct_calls(body_stmts):
+                raw_dotted = cls._call_dotted_name(sub.func)
+                dotted = cls._resolve_dotted_name(raw_dotted, alias_map)
                 if dotted in cls.PATH_SINKS or dotted.startswith("shutil."):
                     findings.append(
                         AuditFinding(
@@ -413,7 +541,7 @@ class OuroborosAuditor:
                     )
                     break
 
-        cls._inspect_ssrf_scope(fn_node, body_source, fn_node.name, findings)
+        cls._inspect_ssrf_scope(fn_node, fn_node.name, findings, alias_map)
 
         docstring = ast.get_docstring(fn_node)
         if docstring:
@@ -444,8 +572,10 @@ class OuroborosAuditor:
         cls,
         call_node: ast.Call,
         findings: List[AuditFinding],
+        alias_map: Dict[str, str],
     ) -> None:
-        dotted = cls._call_dotted_name(call_node.func)
+        raw_dotted = cls._call_dotted_name(call_node.func)
+        dotted = cls._resolve_dotted_name(raw_dotted, alias_map)
         lineno = getattr(call_node, "lineno", 1)
 
         if dotted in cls.CMD_INJECTION_SINKS:
