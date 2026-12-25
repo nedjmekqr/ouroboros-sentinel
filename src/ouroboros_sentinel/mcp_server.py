@@ -130,6 +130,37 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["code_or_github_url"],
         },
     },
+    {
+        "name": "verify_before_install",
+        "description": (
+            "Verify-Before-Install MCP pre-flight security gate. Queries "
+            "GET /api/v1/reputation/<org>/<repo> on the Cloudflare Edge Oracle "
+            "and optionally runs POST /public/scan on github_url. Returns a "
+            "structured ALLOW, WARN, or BLOCK verdict with Trust Page and SVG "
+            "badge URLs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repository": {
+                    "type": "string",
+                    "description": (
+                        "Repository slug in '<org>/<repo>' format "
+                        "(e.g. 'acme/mcp-server')."
+                    ),
+                },
+                "github_url": {
+                    "type": "string",
+                    "description": (
+                        "Optional public GitHub PR or Python file URL to scan "
+                        "live via POST /public/scan (recommended when "
+                        "repository reputation is UNAUDITED)."
+                    ),
+                },
+            },
+            "required": ["repository"],
+        },
+    },
 ]
 
 
@@ -168,6 +199,10 @@ def default_http_request(
     headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Any]:
     """Execute an HTTP JSON request using only urllib.request."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return 0, {"error": f"Blocked invalid URL scheme or host: {url}"}
+
     req_headers: Dict[str, str] = {
         "Accept": "application/json",
         "User-Agent": USER_AGENT,
@@ -223,6 +258,104 @@ def _tool_text_result(data: Any, is_error: bool = False) -> Dict[str, Any]:
         ],
         "isError": is_error,
     }
+
+
+def _evaluate_install_verdict(
+    reputation: Dict[str, Any],
+    scan_result: Optional[Dict[str, Any]],
+    scan_error: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """Compute ALLOW / WARN / BLOCK verdict for verify_before_install."""
+    reasons: List[str] = []
+    rep_status = str(reputation.get("status", "UNAUDITED")).upper()
+    monitored = bool(reputation.get("continuously_monitored", False))
+    rep_cwe_count = reputation.get("cwe_violations")
+
+    audit = (
+        scan_result.get("audit")
+        if isinstance(scan_result, dict)
+        and isinstance(scan_result.get("audit"), dict)
+        else None
+    )
+    findings = (
+        audit.get("findings", [])
+        if isinstance(audit, dict)
+        and isinstance(audit.get("findings"), list)
+        else []
+    )
+
+    blocking_reasons: List[str] = []
+    if rep_status == "FAIL":
+        blocking_reasons.append(
+            "Reputation Oracle status is FAIL for this repository."
+        )
+    if isinstance(rep_cwe_count, int) and rep_cwe_count > 0:
+        blocking_reasons.append(
+            f"Reputation Oracle reports {rep_cwe_count} CWE violation(s)."
+        )
+
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        cwe_id = str(finding.get("cwe_id", "")).upper()
+        severity = str(finding.get("severity", "")).upper()
+        if "MCP-POISON" in cwe_id:
+            blocking_reasons.append(
+                f"Detected {cwe_id} ({severity or 'CRITICAL'}) "
+                "tool-poisoning indicator."
+            )
+        elif cwe_id.startswith("CWE") and severity in ("CRITICAL", "HIGH"):
+            blocking_reasons.append(
+                f"Detected {severity} vulnerability {cwe_id}."
+            )
+
+    if isinstance(audit, dict) and audit.get("ast_valid") is False:
+        blocking_reasons.append("Live scan failed Python AST validation.")
+
+    if blocking_reasons:
+        return "BLOCK", blocking_reasons
+
+    if scan_error:
+        reasons.append(f"Live pre-flight scan error: {scan_error}")
+        return "WARN", reasons
+
+    if isinstance(audit, dict):
+        if len(findings) == 0 and audit.get("passed", True):
+            reasons.append("Live pre-flight scan passed with 0 findings.")
+            if rep_status == "PASS" and monitored:
+                reasons.append(
+                    "Repository is PASS and continuously monitored."
+                )
+            return "ALLOW", reasons
+        reasons.append(
+            f"Live pre-flight scan returned {len(findings)} non-blocking "
+            "style/warning finding(s)."
+        )
+        return "WARN", reasons
+
+    if rep_status == "PASS":
+        if monitored:
+            reasons.append(
+                "Reputation status is PASS with continuous monitoring active."
+            )
+            return "ALLOW", reasons
+        if rep_cwe_count in (0, None):
+            reasons.append(
+                "Reputation status is PASS with 0 recorded CWE findings."
+            )
+            return "ALLOW", reasons
+
+    if rep_status == "UNAUDITED":
+        reasons.append(
+            "Repository is UNAUDITED. Supply 'github_url' for a live "
+            "pre-flight scan before installing."
+        )
+        return "WARN", reasons
+
+    reasons.append(
+        f"Repository reputation status '{rep_status}' requires manual review."
+    )
+    return "WARN", reasons
 
 
 class OuroborosMCPServer:
@@ -328,7 +461,103 @@ class OuroborosMCPServer:
                 is_error=is_err,
             )
 
+        if name == "verify_before_install":
+            return self._verify_before_install(arguments)
+
         raise KeyError(f"Unknown tool: {name}")
+
+    def _verify_before_install(
+        self, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Run Verify-Before-Install pre-flight gate via Edge Oracle."""
+        repo_raw = arguments.get("repository")
+        if not isinstance(repo_raw, str) or not repo_raw.strip():
+            return _tool_text_result(
+                {"error": "'repository' must be '<org>/<repo>'."},
+                is_error=True,
+            )
+        try:
+            org, repo = _normalize_repo_slug(repo_raw)
+        except ValueError as exc:
+            return _tool_text_result({"error": str(exc)}, is_error=True)
+
+        gh_url_raw = arguments.get("github_url")
+        if gh_url_raw is not None and not isinstance(gh_url_raw, str):
+            return _tool_text_result(
+                {"error": "'github_url' must be a URL string when provided."},
+                is_error=True,
+            )
+        gh_url = gh_url_raw.strip() if isinstance(gh_url_raw, str) else ""
+
+        org_q = urllib.parse.quote(org, safe="")
+        repo_q = urllib.parse.quote(repo, safe="")
+        rep_url = f"{self.edge_url}/api/v1/reputation/{org_q}/{repo_q}"
+        rep_status, rep_resp = self.http_client("GET", rep_url, None, None)
+        if rep_status < 200 or rep_status >= 300:
+            return _tool_text_result(
+                {
+                    "http_status": rep_status,
+                    "error": "Failed to query Reputation Oracle.",
+                    "reputation": rep_resp,
+                },
+                is_error=True,
+            )
+
+        rep_dict: Dict[str, Any] = (
+            rep_resp if isinstance(rep_resp, dict) else {}
+        )
+        rep_state = str(rep_dict.get("status", "UNAUDITED")).upper()
+        monitored = bool(rep_dict.get("continuously_monitored", False))
+        trust_page_url = (
+            rep_dict.get("trust_page_url")
+            or f"{self.edge_url}/trust/{org_q}/{repo_q}"
+        )
+        badge_url = (
+            rep_dict.get("badge_url")
+            or f"{self.edge_url}/badge/{org_q}/{repo_q}.svg"
+        )
+
+        scan_resp: Optional[Dict[str, Any]] = None
+        scan_status: Optional[int] = None
+        scan_error: Optional[str] = None
+        if gh_url:
+            scan_status, raw_scan = self.http_client(
+                "POST",
+                f"{self.edge_url}/public/scan",
+                {"github_url": gh_url},
+                None,
+            )
+            if 200 <= scan_status < 300 and isinstance(raw_scan, dict):
+                scan_resp = raw_scan
+            else:
+                err_msg = (
+                    raw_scan.get("error")
+                    if isinstance(raw_scan, dict)
+                    else str(raw_scan)
+                )
+                scan_error = (
+                    f"HTTP {scan_status}: {err_msg or 'scan request failed'}"
+                )
+
+        verdict, reasons = _evaluate_install_verdict(
+            rep_dict, scan_resp, scan_error=scan_error
+        )
+        payload: Dict[str, Any] = {
+            "verdict": verdict,
+            "repository": f"{org}/{repo}",
+            "reasons": reasons,
+            "reputation_status": rep_state,
+            "continuously_monitored": monitored,
+            "trust_page_url": trust_page_url,
+            "badge_url": badge_url,
+            "reputation": rep_dict,
+            "live_scan": scan_resp,
+        }
+        if scan_status is not None:
+            payload["scan_http_status"] = scan_status
+        if isinstance(scan_resp, dict) and scan_resp.get("certificate_url"):
+            payload["certificate_url"] = scan_resp["certificate_url"]
+        return _tool_text_result(payload, is_error=False)
 
     def handle_message(self, message: Any) -> Optional[Dict[str, Any]]:
         """Process a single decoded JSON-RPC 2.0 request or notification."""

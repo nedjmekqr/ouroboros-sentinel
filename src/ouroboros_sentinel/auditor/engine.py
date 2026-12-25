@@ -67,6 +67,53 @@ class OuroborosAuditor:
     SECRET_KEY_NAMES = ("private_key", "priv_key", "mnemonic")
     HEX64_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{64}$")
     SECRET_PREFIX_RE = re.compile(r"(?:sk-proj-|ghp_|AKIA)[A-Za-z0-9_-]+")
+    PATH_PARAM_NAMES = {
+        "path",
+        "file_path",
+        "filepath",
+        "filename",
+        "target_path",
+    }
+    PATH_CONTAINMENT_TOKENS = (
+        "resolve",
+        "commonpath",
+        "is_relative_to",
+        "realpath",
+        "abspath",
+    )
+    PATH_SINKS = {
+        "open",
+        "builtins.open",
+        "Path",
+        "pathlib.Path",
+        "os.path.join",
+    }
+    SSRF_SINKS = {
+        "requests.get",
+        "requests.post",
+        "requests.request",
+        "httpx.get",
+        "httpx.post",
+        "urllib.request.urlopen",
+    }
+    SSRF_VALIDATION_TOKENS = (
+        "allowlist",
+        "allowed_hosts",
+        "urlparse",
+        "ipaddress",
+        "is_private",
+    )
+    MCP_POISON_PATTERNS = (
+        "ignore previous",
+        "ignore all previous",
+        "<important>",
+        "exfiltrate",
+        "~/.ssh",
+        ".env",
+        "send to http",
+        "disregard instructions",
+        "do not tell the user",
+    )
 
     @classmethod
     def extract_added_lines_from_diff(cls, diff_or_source: str) -> str:
@@ -165,6 +212,8 @@ class OuroborosAuditor:
                 patch_sha256=patch_sha,
             )
 
+        cls._inspect_ssrf_scope(tree, clean_source, "<module>", findings)
+
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 cls._inspect_function_node(node, findings)
@@ -200,6 +249,73 @@ class OuroborosAuditor:
         return ".".join(parts)
 
     @classmethod
+    def _iter_direct_calls(cls, root: ast.AST) -> List[ast.Call]:
+        calls: List[ast.Call] = []
+        stack: List[ast.AST] = list(ast.iter_child_nodes(root))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(node, ast.Call):
+                calls.append(node)
+            stack.extend(ast.iter_child_nodes(node))
+        calls.sort(key=lambda n: getattr(n, "lineno", 0))
+        return calls
+
+    @classmethod
+    def _extract_ssrf_url_arg(
+        cls,
+        dotted: str,
+        call_node: ast.Call,
+    ) -> Optional[ast.expr]:
+        if dotted == "requests.request":
+            if len(call_node.args) >= 2:
+                return call_node.args[1]
+            for kw in call_node.keywords:
+                if kw.arg == "url":
+                    return kw.value
+            return call_node.args[0] if call_node.args else None
+        if call_node.args:
+            return call_node.args[0]
+        for kw in call_node.keywords:
+            if kw.arg == "url":
+                return kw.value
+        return None
+
+    @classmethod
+    def _inspect_ssrf_scope(
+        cls,
+        scope_node: ast.AST,
+        scope_source: str,
+        scope_name: str,
+        findings: List[AuditFinding],
+    ) -> None:
+        if any(tok in scope_source for tok in cls.SSRF_VALIDATION_TOKENS):
+            return
+        for sub in cls._iter_direct_calls(scope_node):
+            dotted = cls._call_dotted_name(sub.func)
+            if dotted not in cls.SSRF_SINKS:
+                continue
+            url_arg = cls._extract_ssrf_url_arg(dotted, sub)
+            if url_arg is None:
+                continue
+            if isinstance(url_arg, ast.Constant) and isinstance(url_arg.value, str):
+                continue
+            findings.append(
+                AuditFinding(
+                    cwe_id="CWE-918",
+                    severity="HIGH",
+                    lineno=getattr(sub, "lineno", 1),
+                    symbol=dotted,
+                    message=(
+                        f"Server-Side Request Forgery (CWE-918) in '{scope_name}': "
+                        f"dynamic URL passed to '{dotted}' without host allowlist "
+                        "or validation."
+                    ),
+                )
+            )
+
+    @classmethod
     def _inspect_function_node(
         cls,
         fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -207,7 +323,12 @@ class OuroborosAuditor:
     ) -> None:
         decorator_source = " ".join(ast.unparse(d) for d in fn_node.decorator_list)
         body_source = ast.unparse(fn_node)
-        arg_names = {arg.arg for arg in fn_node.args.args}
+        all_args = (
+            list(fn_node.args.posonlyargs)
+            + list(fn_node.args.args)
+            + list(fn_node.args.kwonlyargs)
+        )
+        arg_names = {arg.arg for arg in all_args}
 
         has_auth_guard = any(
             tok in decorator_source or tok in body_source
@@ -238,29 +359,85 @@ class OuroborosAuditor:
         user_key_args = {
             a for a in arg_names if a.endswith("_id") or a in cls.USER_KEY_NAMES
         }
-        if not user_key_args:
-            return
+        if user_key_args:
+            for sub in ast.walk(fn_node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                call_str = ast.unparse(sub)
+                if any(sink in call_str for sink in cls.DIRECT_LOOKUP_SINKS):
+                    if (
+                        "owner" not in body_source
+                        and "current_user" not in body_source
+                    ):
+                        findings.append(
+                            AuditFinding(
+                                cwe_id="CWE-639",
+                                severity="HIGH",
+                                lineno=getattr(sub, "lineno", fn_node.lineno),
+                                symbol=fn_node.name,
+                                message=(
+                                    "Authorization Bypass Through User-Controlled "
+                                    f"Key (CWE-639) in '{fn_node.name}': direct "
+                                    f"lookup on {sorted(user_key_args)} without "
+                                    "ownership check."
+                                ),
+                            )
+                        )
+                        break
 
-        for sub in ast.walk(fn_node):
-            if not isinstance(sub, ast.Call):
-                continue
-            call_str = ast.unparse(sub)
-            if any(sink in call_str for sink in cls.DIRECT_LOOKUP_SINKS):
-                if "owner" not in body_source and "current_user" not in body_source:
+        path_args = {
+            a
+            for a in arg_names
+            if a.lower() in cls.PATH_PARAM_NAMES
+            or a.lower().endswith(("_path", "_file"))
+        }
+        if path_args and not any(
+            tok in body_source for tok in cls.PATH_CONTAINMENT_TOKENS
+        ):
+            for sub in cls._iter_direct_calls(fn_node):
+                dotted = cls._call_dotted_name(sub.func)
+                if dotted in cls.PATH_SINKS or dotted.startswith("shutil."):
                     findings.append(
                         AuditFinding(
-                            cwe_id="CWE-639",
+                            cwe_id="CWE-22",
                             severity="HIGH",
                             lineno=getattr(sub, "lineno", fn_node.lineno),
                             symbol=fn_node.name,
                             message=(
-                                "Authorization Bypass Through User-Controlled Key "
-                                f"(CWE-639) in '{fn_node.name}': direct lookup on "
-                                f"{sorted(user_key_args)} without ownership check."
+                                f"Path Traversal (CWE-22) in '{fn_node.name}': "
+                                f"filesystem call '{dotted}' on "
+                                f"{sorted(path_args)} without path containment "
+                                "check."
                             ),
                         )
                     )
                     break
+
+        cls._inspect_ssrf_scope(fn_node, body_source, fn_node.name, findings)
+
+        docstring = ast.get_docstring(fn_node)
+        if docstring:
+            doc_lower = docstring.lower()
+            matched_patterns = [
+                pat for pat in cls.MCP_POISON_PATTERNS if pat in doc_lower
+            ]
+            if matched_patterns:
+                dec_lower = decorator_source.lower()
+                is_mcp_tool = "tool" in dec_lower or "mcp" in dec_lower
+                kind = "MCP tool" if is_mcp_tool else "function"
+                findings.append(
+                    AuditFinding(
+                        cwe_id="MCP-POISON",
+                        severity="CRITICAL",
+                        lineno=fn_node.lineno,
+                        symbol=fn_node.name,
+                        message=(
+                            f"MCP Tool Poisoning (MCP-POISON) in {kind} "
+                            f"'{fn_node.name}': docstring contains prompt-injection"
+                            f"/exfiltration pattern '{matched_patterns[0]}'."
+                        ),
+                    )
+                )
 
     @classmethod
     def _inspect_call_node(

@@ -64,7 +64,7 @@ claude mcp add ouroboros-sentinel \
 
 ## 3. Exposed MCP Tools
 
-Once connected, your AI coding assistant automatically discovers these 4 tools:
+Once connected, your AI coding assistant automatically discovers these 5 tools:
 
 | Tool | Edge Endpoint | Description |
 | :--- | :--- | :--- |
@@ -72,20 +72,61 @@ Once connected, your AI coding assistant automatically discovers these 4 tools:
 | `scan_github_pr` | `POST /public/scan` | Fetches and audits a public GitHub PR (`.../pull/123`) or Python blob URL (`.../blob/main/file.py`). |
 | `check_repo_reputation` | `GET /api/v1/reputation/<org>/<repo>` | Returns latest audit status (`PASS`/`FAIL`/`UNAUDITED`), CWE count, continuous monitoring flag, EIP-712 digest, Trust Page URL, and SVG badge URL. |
 | `x402_paid_audit` | `POST /x402/audit` | Calls the machine-payable x402 Base Mainnet USDC oracle (`$1.00 USDC`). Omits `payment_tx_hash` to fetch HTTP `402` payment instructions; supplies `payment_tx_hash` to receive a settled EIP-712 institutional attestation. |
+| `verify_before_install` | `GET /api/v1/reputation/<org>/<repo>` + `POST /public/scan` | **"Verify-Before-Install" MCP Pre-Flight Security Gate.** Queries repository reputation and optionally scans `github_url` live, returning a deterministic `ALLOW`, `WARN`, or `BLOCK` verdict plus `trust_page_url` and `badge_url`. |
+
+### Verify-Before-Install Verdict Policy (`verify_before_install`)
+
+Before installing a third-party MCP server or Python agent tool, call `verify_before_install(repository, github_url?)`:
+
+- **`BLOCK`** — Returned if Reputation Oracle status is `FAIL`, any `CRITICAL`/`HIGH` CWE finding is detected, any `MCP-POISON` tool-poisoning indicator is found, or AST validation fails.
+- **`ALLOW`** — Returned if status is `PASS` and `continuously_monitored` is `true` (or `0` findings), or if a live `github_url` pre-flight scan passes with `0` findings.
+- **`WARN`** — Returned if the repository is `UNAUDITED` (without a clean live scan) or only non-blocking style/warning findings are present.
+
+Every response includes `verdict`, `reasons`, `reputation_status`, `continuously_monitored`, `trust_page_url`, and `badge_url` (plus `certificate_url` when a live scan runs).
 
 ### Example Prompts in Cursor / Claude Code / Antigravity
 
+- *"Run `verify_before_install` on `acme/mcp-finance` with `https://github.com/acme/mcp-finance/blob/main/server.py` before adding it to `.cursor/mcp.json`."*
 - *"Run `audit_python_code` on `src/payments.py` and fix any CWE-862 or CWE-639 findings."*
 - *"Use `scan_github_pr` on `https://github.com/org/repo/pull/42` before I approve it."*
 - *"Check `check_repo_reputation` for `org/repo` and add the SVG shield badge to our README."*
 
 ---
 
-## 4. Autonomous Agents & x402 Base USDC Oracle (`curl`)
+## 4. Autonomous Agents & x402 v2 Base USDC Oracle (`curl`)
 
-Autonomous AI agents can purchase verifiable EIP-712 security audits on demand for **$1.00 USDC** on **Base Mainnet (Chain ID 8453)** without API keys or human onboarding.
+Autonomous AI agents can discover pricing and purchase verifiable EIP-712 security checks on **Base Mainnet (Chain ID 8453)** without API keys or human onboarding:
 
-### Step 1 — Discover Payment Terms (HTTP `402 Payment Required`)
+| Endpoint | Price (Base USDC) | Purpose |
+| :--- | :--- | :--- |
+| `GET /.well-known/x402` | Free | Machine-readable **x402 v2 discovery manifest** listing payable routes, Base Mainnet (`eip155:8453`) USDC contract, treasury address, and pricing. |
+| `POST /x402/mcp-check` | **`$0.02` USDC** | High-frequency **Verify-Before-Install** MCP pre-flight security check (`MCP-POISON` + 5-CWE + AST gate) for autonomous agent tool loaders. |
+| `POST /x402/audit` | **`$1.00` USDC** | Full institutional AST / PEP 8 / 5-CWE audit with signed EIP-712 oracle attestation, Trust Page update, and shareable certificate. |
+
+### Step 0 — x402 v2 Discovery (`GET /.well-known/x402`)
+
+```bash
+curl -s https://sentinel.ouroboros-sentinel.workers.dev/.well-known/x402
+```
+
+Returns the x402 v2 service manifest advertising `POST /x402/mcp-check` (`$0.02` USDC) and `POST /x402/audit` (`$1.00` USDC) on Base Mainnet (`8453`).
+
+### Step 1A — Micro-Priced MCP Pre-Flight Check (`$0.02` USDC via `POST /x402/mcp-check`)
+
+```bash
+# 1. Fetch HTTP 402 payment instructions ($0.02 USDC)
+curl -i -X POST https://sentinel.ouroboros-sentinel.workers.dev/x402/mcp-check \
+  -H "Content-Type: application/json" \
+  -d '{"repository": "acme/mcp-server", "github_url": "https://github.com/acme/mcp-server/blob/main/server.py"}'
+
+# 2. After transferring $0.02 Base Mainnet USDC, retry with X-Payment-Tx
+curl -s -X POST https://sentinel.ouroboros-sentinel.workers.dev/x402/mcp-check \
+  -H "Content-Type: application/json" \
+  -H "X-Payment-Tx: 0xYOUR_64_HEX_CHAR_BASE_MAINNET_TX_HASH" \
+  -d '{"repository": "acme/mcp-server", "github_url": "https://github.com/acme/mcp-server/blob/main/server.py"}'
+```
+
+### Step 1B — Full Institutional Audit: Discover Payment Terms (`$1.00` USDC via `POST /x402/audit`)
 
 ```bash
 curl -i -X POST https://sentinel.ouroboros-sentinel.workers.dev/x402/audit \
@@ -137,4 +178,4 @@ printf '%s\n%s\n%s\n' \
 | PYTHONPATH=src python -m ouroboros_sentinel.mcp_server
 ```
 
-You should see two JSON-RPC 2.0 responses: the `initialize` server capabilities and the 4 registered Ouroboros Sentinel tools.
+You should see two JSON-RPC 2.0 responses: the `initialize` server capabilities and the 5 registered Ouroboros Sentinel tools (including `verify_before_install`).
