@@ -37,13 +37,109 @@ def run_selftest(settings: Settings) -> int:
     return 0
 
 
-def run_audit_file(file_path: str, settings: Settings) -> int:
-    src = Path(file_path).read_text(encoding="utf-8")
-    report = OuroborosAuditor.audit_code_or_patch(
-        src, max_line_length=settings.pep8_max_line_length
-    )
-    print(json.dumps(asdict(report), indent=2))
-    return 0 if report.passed else 1
+def _sarif_level(severity: str) -> str:
+    sev = severity.upper()
+    if sev in ("CRITICAL", "HIGH"):
+        return "error"
+    if sev == "MEDIUM":
+        return "warning"
+    return "note"
+
+
+def build_sarif_report(
+    file_reports: List[tuple[str, object]],
+) -> dict:
+    """Convert one or more AuditReport objects into SARIF 2.1.0 JSON."""
+    rules_map: dict = {}
+    results: List[dict] = []
+    for uri, report in file_reports:
+        for finding in getattr(report, "findings", []):
+            rule_id = finding.cwe_id
+            if rule_id not in rules_map:
+                rules_map[rule_id] = {
+                    "id": rule_id,
+                    "name": rule_id,
+                    "shortDescription": {"text": f"Ouroboros Sentinel {rule_id}"},
+                    "defaultConfiguration": {"level": _sarif_level(finding.severity)},
+                }
+            results.append(
+                {
+                    "ruleId": rule_id,
+                    "level": _sarif_level(finding.severity),
+                    "message": {"text": finding.message},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": uri},
+                                "region": {"startLine": max(1, int(finding.lineno or 1))},
+                            }
+                        }
+                    ],
+                }
+            )
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Ouroboros Sentinel",
+                        "version": "3.2.2",
+                        "informationUri": "https://sentinel.ouroboros-sentinel.workers.dev",
+                        "rules": list(rules_map.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
+def run_audit_file(
+    file_path: str,
+    settings: Settings,
+    output_format: str = "json",
+    output_file: Optional[str] = None,
+) -> int:
+    target = Path(file_path)
+    if target.is_dir():
+        paths = sorted(
+            p for p in target.rglob("*.py")
+            if ".venv" not in p.parts and "__pycache__" not in p.parts
+        )
+    else:
+        paths = [target]
+
+    file_reports: List[tuple[str, object]] = []
+    all_passed = True
+    for p in paths:
+        src = p.read_text(encoding="utf-8", errors="replace")
+        report = OuroborosAuditor.audit_code_or_patch(
+            src, max_line_length=settings.pep8_max_line_length
+        )
+        if not report.passed:
+            all_passed = False
+        rel_uri = p.as_posix()
+        file_reports.append((rel_uri, report))
+
+    if output_format == "sarif":
+        payload = build_sarif_report(file_reports)
+    elif len(file_reports) == 1:
+        payload = asdict(file_reports[0][1])
+    else:
+        payload = {
+            "passed": all_passed,
+            "files_scanned": len(file_reports),
+            "reports": {uri: asdict(rep) for uri, rep in file_reports},
+        }
+
+    rendered = json.dumps(payload, indent=2)
+    if output_file:
+        Path(output_file).write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered)
+    return 0 if all_passed else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -61,7 +157,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Validate production readiness configuration",
     )
     parser.add_argument(
-        "--audit", metavar="FILE", help="Audit a Python file or unified diff"
+        "--audit", metavar="PATH", help="Audit a Python file, unified diff, or directory"
+    )
+    parser.add_argument(
+        "--format",
+        choices=("json", "sarif"),
+        default="json",
+        help="Output format for --audit (default: json; use sarif for GitHub Code Scanning)",
+    )
+    parser.add_argument(
+        "--output",
+        metavar="FILE",
+        default=None,
+        help="Optional output file path for --audit results (e.g. ouroboros.sarif)",
     )
     parser.add_argument(
         "--serve",
@@ -99,7 +207,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if not errors else 1
 
     if args.audit:
-        return run_audit_file(args.audit, settings)
+        return run_audit_file(
+            args.audit,
+            settings,
+            output_format=args.format,
+            output_file=args.output,
+        )
 
     if args.serve:
         errors = settings.validate_production_readiness()
