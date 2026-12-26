@@ -226,12 +226,13 @@ class OuroborosAuditor:
         patch_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         findings: List[AuditFinding] = []
 
-        max_len = 0
+        max_len = max((len(l) for l in clean_source.splitlines()), default=0)
+        if cls._looks_like_ts_js(clean_source):
+            return cls._audit_ts_js(clean_source, patch_sha, max_len, True, findings)
+
         pep8_ok = True
         for idx, line in enumerate(clean_source.splitlines(), start=1):
             line_len = len(line)
-            if line_len > max_len:
-                max_len = line_len
             if line_len > max_line_length:
                 pep8_ok = False
                 findings.append(
@@ -246,9 +247,6 @@ class OuroborosAuditor:
                         ),
                     )
                 )
-
-        if cls._looks_like_ts_js(clean_source):
-            return cls._audit_ts_js(clean_source, patch_sha, max_len, pep8_ok, findings)
 
         try:
             tree = ast.parse(clean_source)
@@ -331,13 +329,23 @@ class OuroborosAuditor:
             if re.search(r"\b(eval\s*\(|new\s+Function\s*\()", line):
                 findings.append(AuditFinding("CWE-94", "CRITICAL", idx, "eval", "Code Injection (CWE-94): dynamic eval()/new Function() in TS/JS.", "Eliminate eval/new Function and use structured JSON parsing."))
                 break
-        # CWE-78 command injection
+        # CWE-78 command injection (ignores RegExp.exec and non-child_process strings)
+        imports_cp = "child_process" in src
         for idx, line in enumerate(lines, start=1):
-            if re.search(r"\b(execSync|exec)\s*\(", line) or ("spawn(" in line and "shell: true" in line):
+            stripped = line.strip()
+            if stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            is_exec_sink = (
+                bool(re.search(r"\bexecSync\s*\(", line))
+                or bool(re.search(r"\bchild_process\.exec\s*\(", line))
+                or (imports_cp and bool(re.search(r"(?<![.\w/-])\bexec\s*\(", line)))
+                or (("spawn(" in line or "spawnSync(" in line) and "shell: true" in line)
+            )
+            if is_exec_sink:
                 findings.append(AuditFinding("CWE-78", "HIGH", idx, "child_process", "OS Command Injection (CWE-78): shell command execution in TS/JS MCP server.", "Use execFileSync/spawn with explicit argv arrays and shell: false."))
                 break
         # CWE-22 path traversal
-        if not any(g in src for g in ("path.resolve", "startsWith(", "realpathSync")):
+        if not any(g in src for g in ("path.resolve", "startsWith(", "realpathSync", "realpath(")):
             for idx, line in enumerate(lines, start=1):
                 if re.search(r"\b(readFileSync|readFile|writeFileSync|writeFile)\s*\(", line):
                     findings.append(AuditFinding("CWE-22", "HIGH", idx, "fs", "Path Traversal (CWE-22): filesystem access lacks path.resolve()/containment check.", "Resolve paths with path.resolve(base, input) and verify .startsWith(base)."))
@@ -2657,7 +2665,7 @@ class Default(WorkerEntrypoint):
                 telemetry["server_time_utc"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
                 )
-                telemetry["version"] = "3.2.2"
+                telemetry["version"] = "3.2.3"
                 telemetry["webhook_events_processed"] = wh_count
                 telemetry["attestation_pass"] = int((pass_row or {}).get("p") or 0) if isinstance(pass_row, dict) else 0
                 telemetry["attestation_fail"] = int((pass_row or {}).get("f") or 0) if isinstance(pass_row, dict) else 0
