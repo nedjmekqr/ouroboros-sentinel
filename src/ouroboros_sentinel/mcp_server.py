@@ -20,9 +20,9 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = "ouroboros-sentinel"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "3.2.2"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-11-25")
 DEFAULT_EDGE_URL = "https://sentinel.ouroboros-sentinel.workers.dev"
 DEFAULT_TIMEOUT_SEC = 30
 USER_AGENT = f"Ouroboros-Sentinel-MCP/{SERVER_VERSION}"
@@ -36,11 +36,19 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "audit_python_code",
         "description": (
-            "Audit Python source code or a unified diff for AST validity, "
-            "PEP 8 (<=88 chars), and 5 CWE classes (CWE-94, CWE-78, CWE-502, "
-            "CWE-862, CWE-639) via the Ouroboros Sentinel Edge Oracle. "
-            "Returns findings, security score/grade, and an EIP-712 certificate."
+            "Audit Python or TypeScript/JavaScript source code or a unified diff "
+            "for AST validity, PEP 8 (<=88 chars), and 10 security checks "
+            "(CWE-798, CWE-94, CWE-78, CWE-89, CWE-502, CWE-862 with FastAPI "
+            "router-auth awareness, CWE-639, CWE-22, CWE-918, MCP-POISON) via "
+            "the Ouroboros Sentinel Edge Oracle. Returns findings, security "
+            "score/grade, and an EIP-712 certificate."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -62,10 +70,16 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "scan_github_pr",
         "description": (
-            "Fetch and audit a public GitHub Pull Request or Python file URL "
-            "using the Ouroboros Sentinel Edge Oracle. Returns AST/PEP8/CWE "
+            "Fetch and audit a public GitHub Pull Request or Python/TypeScript/JS "
+            "file URL using the Ouroboros Sentinel Edge Oracle. Returns AST/CWE "
             "findings, certificate URL, and embeddable SVG badge URL."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -88,6 +102,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "latest audit status, CWE violation count, continuous monitoring "
             "state, EIP-712 digest, Trust Page URL, and SVG badge URL."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -108,6 +128,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "With payment_tx_hash, verifies on-chain USDC settlement and "
             "returns a paid EIP-712 institutional audit attestation."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -139,6 +165,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "structured ALLOW, WARN, or BLOCK verdict with Trust Page and SVG "
             "badge URLs."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -152,13 +184,42 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "github_url": {
                     "type": "string",
                     "description": (
-                        "Optional public GitHub PR or Python file URL to scan "
+                        "Optional public GitHub PR or Python/TS/JS file URL to scan "
                         "live via POST /public/scan (recommended when "
                         "repository reputation is UNAUDITED)."
                     ),
                 },
             },
             "required": ["repository"],
+        },
+    },
+    {
+        "name": "pin_mcp_manifest",
+        "description": (
+            "Cryptographic MCP Rug-Pull Firewall. Pins or verifies the SHA-256 "
+            "hash of an MCP server's tool definitions/docstrings on Cloudflare D1 "
+            "(POST /mcp/pin) to detect silent post-approval tool-poisoning drift."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {
+                    "type": "string",
+                    "description": "Unique MCP server identifier (e.g. 'org/mcp-server').",
+                },
+                "tools": {
+                    "type": "array",
+                    "description": "List of MCP tool definition objects (name, description, inputSchema).",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["server_id", "tools"],
         },
     },
 ]
@@ -422,6 +483,30 @@ class OuroborosMCPServer:
             repo_q = urllib.parse.quote(repo, safe="")
             url = f"{self.edge_url}/api/v1/reputation/{org_q}/{repo_q}"
             status, resp = self.http_client("GET", url, None, None)
+            return _tool_text_result(
+                {"http_status": status, "result": resp},
+                is_error=(status < 200 or status >= 300),
+            )
+
+        if name == "pin_mcp_manifest":
+            server_id = arguments.get("server_id")
+            tools = arguments.get("tools")
+            if not isinstance(server_id, str) or not server_id.strip():
+                return _tool_text_result(
+                    {"error": "'server_id' must be a non-empty string."},
+                    is_error=True,
+                )
+            if not isinstance(tools, list):
+                return _tool_text_result(
+                    {"error": "'tools' must be a list of tool definition objects."},
+                    is_error=True,
+                )
+            status, resp = self.http_client(
+                "POST",
+                f"{self.edge_url}/mcp/pin",
+                {"server_id": server_id.strip(), "tools": tools},
+                None,
+            )
             return _tool_text_result(
                 {"http_status": status, "result": resp},
                 is_error=(status < 200 or status >= 300),
