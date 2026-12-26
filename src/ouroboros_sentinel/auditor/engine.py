@@ -213,11 +213,14 @@ class OuroborosAuditor:
             )
 
         alias_map = cls._build_import_alias_map(tree)
+        protected_routers = cls._find_protected_routers(tree, alias_map)
         cls._inspect_ssrf_scope(tree, "<module>", findings, alias_map)
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                cls._inspect_function_node(node, findings, alias_map)
+                cls._inspect_function_node(
+                    node, findings, alias_map, protected_routers
+                )
             elif isinstance(node, ast.Call):
                 cls._inspect_call_node(node, findings, alias_map)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -424,12 +427,84 @@ class OuroborosAuditor:
                 )
             )
 
+    ROUTER_AUTH_KEYWORDS: tuple[str, ...] = (
+        "auth",
+        "verify",
+        "token",
+        "bearer",
+        "jwt",
+        "oauth",
+        "api_key",
+        "security",
+        "session",
+        "permission",
+        "guard",
+    )
+
+    @classmethod
+    def _has_router_auth_deps(
+        cls,
+        call_node: ast.Call,
+        alias_map: Dict[str, str],
+    ) -> bool:
+        for kw in call_node.keywords:
+            if kw.arg != "dependencies":
+                continue
+            dep_syms = cls._collect_ast_symbols([kw.value], alias_map)
+            if not any(d in dep_syms for d in ("Depends", "Security")):
+                continue
+            for sym in dep_syms:
+                if sym in cls.AUTH_IDENTIFIERS:
+                    return True
+                low = sym.lower()
+                if any(k in low for k in cls.ROUTER_AUTH_KEYWORDS):
+                    return True
+        return False
+
+    @classmethod
+    def _find_protected_routers(
+        cls,
+        tree: ast.AST,
+        alias_map: Dict[str, str],
+    ) -> Set[str]:
+        protected: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = node.value
+                if not isinstance(val, ast.Call):
+                    continue
+                raw = cls._call_dotted_name(val.func)
+                resolved = cls._resolve_dotted_name(raw, alias_map)
+                ctor = resolved.rsplit(".", 1)[-1]
+                if ctor in ("APIRouter", "FastAPI") and cls._has_router_auth_deps(
+                    val, alias_map
+                ):
+                    targets = (
+                        node.targets
+                        if isinstance(node, ast.Assign)
+                        else [node.target]
+                    )
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name):
+                            protected.add(tgt.id)
+            elif isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "include_router"
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and cls._has_router_auth_deps(node, alias_map)
+                ):
+                    protected.add(node.args[0].id)
+        return protected
+
     @classmethod
     def _inspect_function_node(
         cls,
         fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
         findings: List[AuditFinding],
         alias_map: Dict[str, str],
+        protected_routers: Optional[Set[str]] = None,
     ) -> None:
         decorator_source = " ".join(ast.unparse(d) for d in fn_node.decorator_list)
         body_stmts = cls._strip_docstring_stmts(fn_node.body)
@@ -453,6 +528,14 @@ class OuroborosAuditor:
         has_auth_guard = any(
             tok in guard_symbols for tok in cls.AUTH_IDENTIFIERS
         )
+        if not has_auth_guard and protected_routers:
+            has_auth_guard = any(
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and isinstance(dec.func.value, ast.Name)
+                and dec.func.value.id in protected_routers
+                for dec in fn_node.decorator_list
+            )
 
         is_mutating_decorator = any(
             isinstance(dec, ast.Call)
