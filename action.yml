@@ -1,0 +1,41 @@
+name: "Ouroboros Sentinel Security Audit"
+description: "Zero-dependency deterministic 10-check Python AST + MCP security auditor with SARIF 2.1.0 GitHub Code Scanning output."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "File or directory path to audit (default: '.')"
+    required: false
+    default: "."
+  format:
+    description: "Output format: sarif or json (default: sarif)"
+    required: false
+    default: "sarif"
+  sarif_file:
+    description: "Output SARIF filename (default: ouroboros-sentinel.sarif)"
+    required: false
+    default: "ouroboros-sentinel.sarif"
+  fail_on_findings:
+    description: "Fail the workflow step when HIGH/CRITICAL findings are detected (true/false)"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Ouroboros Sentinel AST/CWE Audit
+      shell: bash
+      run: |
+        set +e
+        PYTHONPATH="${{ github.action_path }}/src" python3 -m ouroboros_sentinel \
+          --audit "${{ inputs.target }}" \
+          --format "${{ inputs.format }}" \
+          --output "${{ inputs.sarif_file }}"
+        EXIT_CODE=$?
+        set -e
+        if [ "${{ inputs.fail_on_findings }}" = "true" ] && [ "$EXIT_CODE" -ne 0 ]; then
+          echo "::error::Ouroboros Sentinel detected blocking security findings. See ${{ inputs.sarif_file }}."
+          exit "$EXIT_CODE"
+        fi
