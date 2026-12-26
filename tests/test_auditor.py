@@ -406,6 +406,42 @@ class TestOuroborosAuditor(unittest.TestCase):
         self.assertFalse(report_ssrf.passed)
         self.assertIn("CWE-918", {f.cwe_id for f in report_ssrf.findings})
 
+    def test_cwe862_respects_fastapi_router_dependencies(self) -> None:
+        safe_router = (
+            "from fastapi import APIRouter, Depends\n"
+            "router = APIRouter(prefix='/api', dependencies=[Depends(auth)])\n"
+            "@router.post('/candidates')\n"
+            "def create_candidate(payload):\n"
+            "    return payload\n"
+        )
+        report = OuroborosAuditor.audit_code_or_patch(safe_router)
+        self.assertTrue(report.passed, f"Unexpected findings: {report.findings}")
+        self.assertEqual(report.findings, [])
+
+        safe_include = (
+            "from fastapi import FastAPI, APIRouter, Depends\n"
+            "app = FastAPI()\n"
+            "sub = APIRouter()\n"
+            "@sub.delete('/items')\n"
+            "def remove_item(payload):\n"
+            "    return payload\n"
+            "app.include_router(sub, dependencies=[Depends(verify_token)])\n"
+        )
+        report_inc = OuroborosAuditor.audit_code_or_patch(safe_include)
+        self.assertTrue(report_inc.passed)
+        self.assertEqual(report_inc.findings, [])
+
+        unprotected_router = (
+            "from fastapi import APIRouter\n"
+            "router = APIRouter(prefix='/api')\n"
+            "@router.post('/orders')\n"
+            "def create_order(payload):\n"
+            "    return payload\n"
+        )
+        report_bad = OuroborosAuditor.audit_code_or_patch(unprotected_router)
+        self.assertFalse(report_bad.passed)
+        self.assertIn("CWE-862", {f.cwe_id for f in report_bad.findings})
+
     def test_self_audit_engine_passes(self) -> None:
         engine_path = (
             Path(__file__).resolve().parent.parent
