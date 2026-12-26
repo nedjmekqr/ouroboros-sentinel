@@ -1772,6 +1772,11 @@ a{{color:var(--accent);}}
   <section class="card">
     <div class="label">2. Continuous Automated PR Guard — Self-Serve Plans (Base Mainnet USDC)</div>
     <div class="tiers">
+      <div class="tier" style="border-color:var(--ok);">
+        <div style="font-weight:700;">PR Fix Micro-Sprint</div>
+        <div class="price">$99 <span style="font-size:.8rem;color:var(--muted);">one-time (Base USDC / PayPal)</span></div>
+        <p style="font-size:.83rem;color:var(--muted);">1 targeted security fix PR, SARIF GitHub Action CI gate, live SVG README badge, and EIP-712 certificate in 24h.</p><div style="margin-top:10px;"><a href="https://paypal.me/medkhattab/99USD" target="_blank" style="display:inline-block;background:#22c55e;color:#04111d;padding:7px 12px;border-radius:8px;font-weight:700;font-size:.8rem;text-decoration:none;">Pay $99 via PayPal / Card &rarr;</a></div>
+      </div>
       <div class="tier">
         <div style="font-weight:700;">Starter Guard</div>
         <div class="price">$290 <span style="font-size:.8rem;color:var(--muted);">USDC / mo</span></div>
@@ -1797,9 +1802,10 @@ a{{color:var(--accent);}}
       <input id="leadRepo" placeholder="GitHub repo (org/repo)">
       <input id="leadEmail" placeholder="Work email or Telegram/X handle">
       <select id="leadTier">
+        <option value="micro">PR Fix Micro-Sprint ($99 one-time)</option>
         <option value="starter">Starter Guard ($290 USDC/mo)</option>
         <option value="institutional" selected>Institutional Retainer ($650 USDC/mo)</option>
-        <option value="sprint">Protocol Audit Sprint ($1,500 USDC)</option>
+        <option value="sprint">48-Hour Hardening Sprint ($750 one-time)</option>
       </select>
       <button onclick="submitLead()">Request PayPal / Card Invoice or Custom Onboarding</button>
       <div id="leadMsg" style="margin-top:8px;font-size:.84rem;"></div>
@@ -2651,7 +2657,7 @@ class Default(WorkerEntrypoint):
                 telemetry["server_time_utc"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
                 )
-                telemetry["version"] = "3.2.1"
+                telemetry["version"] = "3.2.2"
                 telemetry["webhook_events_processed"] = wh_count
                 telemetry["attestation_pass"] = int((pass_row or {}).get("p") or 0) if isinstance(pass_row, dict) else 0
                 telemetry["attestation_fail"] = int((pass_row or {}).get("f") or 0) if isinstance(pass_row, dict) else 0
