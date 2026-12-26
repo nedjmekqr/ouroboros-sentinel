@@ -3,6 +3,8 @@
 [![Ouroboros Sentinel](https://sentinel.ouroboros-sentinel.workers.dev/badge/nedjmekqr/ouroboros-sentinel.svg)](https://sentinel.ouroboros-sentinel.workers.dev/verify/1)
 [![Glama MCP Server](https://glama.ai/mcp/servers/nedjmekqr/ouroboros-sentinel/badge)](https://glama.ai/mcp/servers/nedjmekqr/ouroboros-sentinel)
 [![Install in Cursor](https://img.shields.io/badge/Install_in-Cursor-000000?style=flat&logo=cursor&logoColor=white)](cursor://anysphere.cursor-deeplink/mcp/install?name=ouroboros-sentinel&config=eyJ1cmwiOiJodHRwczovL3NlbnRpbmVsLm91cm9ib3Jvcy1zZW50aW5lbC53b3JrZXJzLmRldi9tY3AifQ==)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-nedjmekqr-ouroboros-sentinel-2aa5a81e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-nedjmekqr-ouroboros-sentinel-2aa5a81e)
+
 
 Zero-dependency **Base Mainnet (Chain ID 8453)** Security Oracle, deterministic **10-Check Python AST + 6-Check TypeScript/JS MCP Auditor**, **Cryptographic MCP Rug-Pull Firewall**, **GitHub Action (SARIF 2.1.0)**, and **HTTP 402 (`x402` v2)** machine-payable audit oracle running on Cloudflare Python Workers + D1.
 
