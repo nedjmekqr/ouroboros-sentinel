@@ -267,6 +267,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pv.add_argument("--jwks", required=True)
         pv.add_argument("--enterprise-key", default=None)
         pv.add_argument("--revocation-state", default=None)
+        pv.add_argument("--init-revocation-state", action="store_true")
         pv.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="sealed-72h")
         pv.add_argument("--allow-degraded", action="store_true")
         pv.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
@@ -292,6 +293,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             freshness_policy=pargs.freshness_policy,
             allow_degraded=pargs.allow_degraded,
             exit_profile=pargs.exit_profile,
+            init_revocation_state=pargs.init_revocation_state,
         )
         print(msg)
         return code
@@ -302,25 +304,66 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="ouroboros-sentinel verify-promotion")
         p.add_argument("--candidate", required=True)
         p.add_argument("--current", default=None)
-        p.add_argument("--enterprise-key", default=None)
+        p.add_argument("--enterprise-key", required=True)
         p.add_argument("--break-glass", default=None)
         p.add_argument("--state-out", default=None)
+        p.add_argument("--init-promotion", action="store_true")
         pargs = p.parse_args(raw_argv[1:])
         cand = verifier.loads_strict(Path(pargs.candidate).read_text(encoding="utf-8"))
         cur = verifier.loads_strict(Path(pargs.current).read_text(encoding="utf-8")) if pargs.current and Path(pargs.current).exists() else None
-        ent_raw = verifier.loads_strict(Path(pargs.enterprise_key).read_text(encoding="utf-8")) if pargs.enterprise_key else None
+        ent_raw = verifier.loads_strict(Path(pargs.enterprise_key).read_text(encoding="utf-8"))
         ent_jwks = {"keys": [ent_raw]} if (isinstance(ent_raw, dict) and "keys" not in ent_raw) else ent_raw
         bg = verifier.loads_strict(Path(pargs.break_glass).read_text(encoding="utf-8")) if pargs.break_glass else None
         code, msg = airgap.verify_promotion_transition(
             cand,
-            cur,
+            cur if (cur and "payloadType" not in cur) else None,
             enterprise_jwks=ent_jwks,
             candidate_envelope=cand if "payloadType" in cand else None,
+            current_envelope=cur if (cur and "payloadType" in cur) else None,
             break_glass_envelope=bg,
             state_out_path=Path(pargs.state_out) if pargs.state_out else None,
+            init_promotion=pargs.init_promotion,
         )
         print(msg)
         return code
+
+    if raw_argv and raw_argv[0] == "export-github-allowlist":
+        from . import verifier
+
+        p = argparse.ArgumentParser(prog="ouroboros-sentinel export-github-allowlist")
+        p.add_argument("--passport", action="append", required=True, help="Verified DSSE passport JSON path (repeatable)")
+        p.add_argument("--jwks", required=True, help="Local JWKS JSON path")
+        p.add_argument("--revocations", default=None, help="Optional local revocations.json path")
+        p.add_argument("--out", default=None, help="Optional output file path")
+        pargs = p.parse_args(raw_argv[1:])
+        jwks = verifier.loads_strict(Path(pargs.jwks).read_text(encoding="utf-8"))
+        revs = verifier.loads_strict(Path(pargs.revocations).read_text(encoding="utf-8")) if pargs.revocations else None
+        entries = []
+        for pp in pargs.passport:
+            bundle = verifier.loads_strict(Path(pp).read_text(encoding="utf-8"))
+            code, msg, stmt = verifier.verify_bundle(
+                bundle, jwks, revs, allow_missing_revocations=(revs is None), exit_profile="sealed"
+            )
+            if code != 0 or not stmt:
+                sys.stderr.write(f"Rejected {pp}: {msg}\n")
+                return code or 16
+            pred = stmt.get("predicate") or {}
+            subjs = stmt.get("subject") or []
+            dig = (subjs[0].get("digest") or {}) if subjs and isinstance(subjs[0], dict) else {}
+            entries.append({
+                "name": pred.get("repository"),
+                "repository": f"https://github.com/{pred.get('repository')}",
+                "nonce": pred.get("nonce"),
+                "commitSha": dig.get("gitCommit") or pred.get("git_commit"),
+                "ouroborosTreeSha256": dig.get("ouroboros_tree_v1"),
+                "expiresAt": pred.get("expires_at"),
+            })
+        out_txt = json.dumps({"schema": "ouroboros.github-mcp-allowlist.v1", "allowedMcpServers": entries}, indent=2) + "\n"
+        if pargs.out:
+            Path(pargs.out).write_text(out_txt, encoding="utf-8")
+        else:
+            print(out_txt, end="")
+        return 0
 
     parser = argparse.ArgumentParser(
         prog="ouroboros-sentinel",

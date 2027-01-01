@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
 import json
@@ -50,9 +51,23 @@ _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _OCI_DIGEST_RE = re.compile(r"@sha256:([0-9a-f]{64})\b")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024
-_FLOATING_RUNNERS = frozenset({"npx", "uvx", "pipx", "bunx"})
+_FLOATING_RUNNERS = frozenset({"npx", "uvx", "pipx", "bunx", "pnpx", "dlx"})
+_SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh", "env"})
+_PKG_EXEC_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun", "deno", "uv", "go", "cargo"})
+_INLINE_EVAL_FLAGS = frozenset({"-c", "-e", "--eval", "/c", "-command", "-encodedcommand", "-enc"})
 _IGNORED_TREE_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 _IGNORED_TREE_FILES = frozenset({".DS_Store"})
+_SAFE_GIT_REL_RE = re.compile(
+    r"^(HEAD|ORIG_HEAD|FETCH_HEAD|COMMIT_EDITMSG|config|description|index|packed-refs|shallow|"
+    r"info/[^/]+|logs/.+|objects/[0-9a-f]{2}/[0-9a-f]{38,62}|"
+    r"objects/pack/pack-[0-9a-f]+\.(pack|idx|rev|mtimes)|objects/info/[^/]+|"
+    r"refs/.+|hooks/[^/]+\.sample)$"
+)
+
+
+def _is_valid_rpc_id(val: Any) -> bool:
+    """JSON-RPC 2.0 strict id check: only str or int (excluding bool and float)."""
+    return isinstance(val, str) or (isinstance(val, int) and not isinstance(val, bool))
 
 UNSAFE_LOADER_ENV_VARS = frozenset({
     "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
@@ -148,31 +163,70 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def compute_tree_digest(root: Path, *, reject_pyc: bool = False) -> str:
+def _is_junction(p: Path) -> bool:
+    fn = getattr(os.path, "isjunction", None)
+    if fn is not None:
+        try:
+            return bool(fn(p))
+        except Exception:
+            return False
+    return False
+
+
+def _verify_inert_git_dir(git_dir: Path) -> None:
+    """In --sealed mode, ensure .git contains only inert git metadata and no symlinks/scripts."""
+    for dp_str, dnames, fnames in os.walk(git_dir, followlinks=False):
+        dp = Path(dp_str)
+        for d in sorted(dnames):
+            cand = dp / d
+            if cand.is_symlink() or _is_junction(cand):
+                raise LockfileIntegrityError(f"Sealed mode rejected symlink/junction inside .git: {cand}", sealed_code=14)
+        for fn in sorted(fnames):
+            fp = dp / fn
+            if fp.is_symlink() or _is_junction(fp):
+                raise LockfileIntegrityError(f"Sealed mode rejected symlink/junction inside .git: {fp}", sealed_code=14)
+            rel = unicodedata.normalize("NFC", fp.relative_to(git_dir).as_posix())
+            if not _SAFE_GIT_REL_RE.match(rel):
+                raise LockfileIntegrityError(f"Sealed mode rejected unexpected file inside .git: {rel}", sealed_code=14)
+
+
+def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: Optional[Set[Path]] = None) -> str:
     """Compute deterministic cross-platform SHA-256 over a directory tree (`ouroboros-tree-v1`)."""
     root_res = root.resolve()
     if not root_res.is_dir():
         raise LockfileIntegrityError(f"Pinned tree root is not a directory: {root}", sealed_code=14)
 
+    excluded = {p.resolve() for p in (exclude_paths or set())}
     records: List[str] = []
     for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
         dp = Path(dirpath)
         kept_dirs: List[str] = []
         for d in sorted(dirnames):
+            cand = dp / d
+            if _is_junction(cand):
+                raise LockfileIntegrityError(f"Junction point rejected in measured tree: {cand}", sealed_code=14)
             if d in _IGNORED_TREE_DIRS:
+                if cand.is_symlink():
+                    raise LockfileIntegrityError(f"Symlink masquerading as ignored dir rejected: {cand}", sealed_code=14)
                 if reject_pyc and d == "__pycache__":
                     raise LockfileIntegrityError(
-                        f"Sealed mode rejected pre-existing bytecode directory: {dp / d}",
+                        f"Sealed mode rejected pre-existing bytecode directory: {cand}",
                         sealed_code=14,
                     )
+                if reject_pyc and d == ".git":
+                    _verify_inert_git_dir(cand)
                 continue
-            cand = dp / d
             if cand.is_symlink():
                 try:
                     target_res = cand.resolve(strict=True)
-                    target_res.relative_to(root_res)
+                    rel_target = target_res.relative_to(root_res)
                 except Exception as exc:
                     raise LockfileIntegrityError(f"Escaping directory symlink rejected: {cand} ({exc})", sealed_code=14) from exc
+                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                    raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {cand}", sealed_code=14)
+                rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
+                link_tgt = unicodedata.normalize("NFC", os.readlink(cand).replace("\\", "/"))
+                records.append(f"{rel}\x00L\x000000\x00{len(link_tgt)}\x00{hashlib.sha256(link_tgt.encode('utf-8')).hexdigest()}")
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -183,14 +237,18 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False) -> str:
                     raise LockfileIntegrityError(f"Sealed mode rejected bytecode file: {dp / fn}", sealed_code=14)
                 continue
             fp = dp / fn
+            if fp.resolve() in excluded:
+                continue
             rel = unicodedata.normalize("NFC", fp.relative_to(root_res).as_posix())
             st = os.lstat(fp)
             if stat.S_ISLNK(st.st_mode):
                 try:
                     target_res = fp.resolve(strict=True)
-                    target_res.relative_to(root_res)
+                    rel_target = target_res.relative_to(root_res)
                 except Exception as exc:
                     raise LockfileIntegrityError(f"Escaping file symlink rejected: {fp} ({exc})", sealed_code=14) from exc
+                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                    raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
                 link_tgt = unicodedata.normalize("NFC", os.readlink(fp).replace("\\", "/"))
                 records.append(f"{rel}\x00L\x000000\x00{len(link_tgt)}\x00{hashlib.sha256(link_tgt.encode('utf-8')).hexdigest()}")
                 continue
@@ -225,35 +283,77 @@ def compute_python_dist_digest(pkg_name: str) -> str:
     return "sha256:" + hashlib.sha256(("ouroboros-pydist-v1\x00" + "\n".join(lines)).encode("utf-8")).hexdigest()
 
 
+def _extract_oci_image_arg(command: List[str]) -> str:
+    """Extract the positional OCI image reference from `docker/podman run ... <image>`."""
+    value_flags = {
+        "-e", "--env", "--env-file", "-v", "--volume", "--mount", "-p", "--publish",
+        "-u", "--user", "-w", "--workdir", "--name", "--network", "--net",
+        "--entrypoint", "--security-opt", "--cap-add", "--cap-drop", "--label", "-l",
+        "--cpus", "-m", "--memory", "--pids-limit", "--platform", "--userns",
+    }
+    i = 1
+    if i < len(command) and command[i] in ("run", "container"):
+        i += 1
+        if i < len(command) and command[i] == "run":
+            i += 1
+    while i < len(command):
+        tok = command[i]
+        if tok == "--":
+            return command[i + 1] if i + 1 < len(command) else ""
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return ""
+
+
 def measure_implementation(
     command: List[str],
     pin_target: Optional[str] = None,
     pin_mode: str = "auto",
     *,
     reject_pyc: bool = False,
+    exclude_paths: Optional[Set[Path]] = None,
 ) -> Dict[str, Any]:
     """Measure executable / tree / dist / OCI digest for pre-spawn Scenario-2 pinning."""
     exe_raw = command[0] if command else ""
     exe_base = Path(exe_raw).name.lower()
-    if exe_base in _FLOATING_RUNNERS:
+    exe_stem = Path(exe_raw).stem.lower()
+    if exe_base in _FLOATING_RUNNERS or exe_stem in _FLOATING_RUNNERS:
         raise LockfileIntegrityError(
             f"Floating runner '{exe_base}' is prohibited under locked/sealed mode; pin a local path, dist, or @sha256 OCI image.",
             sealed_code=16,
         )
+    if exe_stem in _SHELL_WRAPPERS or exe_stem in _PKG_EXEC_RUNNERS:
+        raise LockfileIntegrityError(
+            f"Shell/wrapper/package runner '{exe_base}' is prohibited under locked/sealed mode.",
+            sealed_code=16,
+        )
+    for arg in command[1:]:
+        al = arg.lower()
+        if al in _INLINE_EVAL_FLAGS or al.startswith("--eval="):
+            raise LockfileIntegrityError(
+                f"Inline code evaluation flag '{arg}' is prohibited under locked/sealed mode.",
+                sealed_code=16,
+            )
     resolved_exe = shutil.which(exe_raw) if exe_raw else None
     exe_path = Path(resolved_exe or exe_raw).resolve() if exe_raw else None
+    args_tail = list(command[1:])
 
-    if pin_mode == "oci_image" or (pin_mode == "auto" and exe_base in ("docker", "podman", "docker.exe", "podman.exe")):
-        joined = " ".join(command)
-        m = _OCI_DIGEST_RE.search(joined)
+    if pin_mode == "oci_image" or (pin_mode == "auto" and exe_stem in ("docker", "podman")):
+        img_arg = _extract_oci_image_arg(command)
+        m = _OCI_DIGEST_RE.search(img_arg)
         if not m:
-            raise LockfileIntegrityError("OCI container launch must be pinned with @sha256:<64hex>", sealed_code=14)
-        return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "entrypoint": str(exe_path or exe_raw)}
+            raise LockfileIntegrityError("OCI container launch must be pinned with @sha256:<64hex> on the image reference", sealed_code=14)
+        return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "entrypoint": str(exe_path or exe_raw), "args": args_tail}
 
     if pin_mode == "python_dist":
         if not pin_target:
             raise LockfileIntegrityError("--pin-mode python_dist requires --pin-target <package>", sealed_code=16)
-        return {"mode": "python_dist", "target": pin_target, "dist_sha256": compute_python_dist_digest(pin_target)}
+        return {"mode": "python_dist", "target": pin_target, "dist_sha256": compute_python_dist_digest(pin_target), "args": args_tail}
 
     target_path: Optional[Path] = Path(pin_target).resolve() if pin_target else None
     if target_path is None and len(command) >= 2:
@@ -268,18 +368,20 @@ def measure_implementation(
         return {
             "mode": "directory_tree",
             "root": str(target_path),
-            "tree_sha256": compute_tree_digest(target_path, reject_pyc=reject_pyc),
+            "tree_sha256": compute_tree_digest(target_path, reject_pyc=reject_pyc, exclude_paths=exclude_paths),
             "entrypoint": str(exe_path or exe_raw),
             "entrypoint_sha256": f"sha256:{_file_sha256(exe_path)}" if (exe_path and exe_path.is_file()) else "",
+            "args": args_tail,
         }
 
     if target_path is not None and target_path.is_file():
         return {
             "mode": "directory_tree",
             "root": str(target_path.parent),
-            "tree_sha256": compute_tree_digest(target_path.parent, reject_pyc=reject_pyc),
+            "tree_sha256": compute_tree_digest(target_path.parent, reject_pyc=reject_pyc, exclude_paths=exclude_paths),
             "entrypoint": str(target_path),
             "entrypoint_sha256": f"sha256:{_file_sha256(target_path)}",
+            "args": args_tail,
         }
 
     if exe_path is not None and exe_path.is_file():
@@ -287,13 +389,14 @@ def measure_implementation(
             "mode": "single_binary",
             "entrypoint": str(exe_path),
             "executable_sha256": f"sha256:{_file_sha256(exe_path)}",
+            "args": args_tail,
         }
 
     raise LockfileIntegrityError(f"Could not resolve target executable for pinning: {exe_raw!r}", sealed_code=14)
 
 
 def verify_implementation_match(pinned_impl: Dict[str, Any], measured_impl: Dict[str, Any]) -> None:
-    """Fail closed with Exit 14 if any pinned implementation digest changed."""
+    """Fail closed with Exit 14 if any pinned implementation digest or pinned args changed."""
     if pinned_impl.get("mode") != measured_impl.get("mode"):
         raise LockfileIntegrityError(
             f"Implementation mode mismatch: pinned={pinned_impl.get('mode')} vs measured={measured_impl.get('mode')}",
@@ -308,6 +411,8 @@ def verify_implementation_match(pinned_impl: Dict[str, Any], measured_impl: Dict
                     f"Scenario-2 Implementation drift on {k}: expected {exp[:22]}..., got {str(got)[:22]}...",
                     sealed_code=14,
                 )
+    if "args" in pinned_impl and list(pinned_impl.get("args") or []) != list(measured_impl.get("args") or []):
+        raise LockfileIntegrityError("Scenario-2 Implementation drift on pinned command arguments.", sealed_code=14)
 
 
 def build_safe_env(
@@ -377,6 +482,8 @@ def verify_startup_passport_with_statement(
     allow_degraded: bool = False,
     exit_profile: str = "legacy",
     now: Optional[float] = None,
+    init_revocation_state: bool = False,
+    rules_manifest_path: Optional[str] = None,
 ) -> Tuple[int, str, Optional[Dict[str, Any]]]:
     """Fail-closed DSSE Trust Passport startup verification."""
     if not require_dsse:
@@ -392,6 +499,7 @@ def verify_startup_passport_with_statement(
         ent_raw = verifier.loads_strict(Path(enterprise_key_path).read_text(encoding="utf-8")) if enterprise_key_path else None
         ent_jwks = {"keys": [ent_raw]} if (isinstance(ent_raw, dict) and "keys" not in ent_raw) else ent_raw
         ent_app = verifier.loads_strict(Path(enterprise_approval_path).read_text(encoding="utf-8")) if enterprise_approval_path else None
+        rules_manifest = verifier.loads_strict(Path(rules_manifest_path).read_text(encoding="utf-8")) if rules_manifest_path else None
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SIGNATURE_INVALID: failed to load passport/jwks/revocations ({exc})", None
 
@@ -411,6 +519,8 @@ def verify_startup_passport_with_statement(
         freshness_policy=freshness_policy,
         allow_degraded=allow_degraded,
         exit_profile=exit_profile,
+        init_revocation_state=init_revocation_state,
+        rules_manifest=rules_manifest,
     )
     return code, msg, stmt
 
@@ -686,20 +796,40 @@ class SentinelFirewallState:
     def check_batch_or_msg(self, msg: Any) -> Optional[Any]:
         """Inspect either a single JSON-RPC dict or a JSON-RPC batch list."""
         if isinstance(msg, dict):
+            msg_id = msg.get("id")
+            if msg_id is not None and not _is_valid_rpc_id(msg_id):
+                self.fatal_exit_code = 10
+                return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC id type"}}
             return self.check_tool_call(msg)
         if isinstance(msg, list):
             if not msg:
+                self.fatal_exit_code = 10
                 return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Empty JSON-RPC batch rejected"}}
+            seen_ids: Set[Tuple[str, Any]] = set()
             errs: List[Dict[str, Any]] = []
             for item in msg:
                 if not isinstance(item, dict):
-                    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Malformed JSON-RPC batch item rejected"}}
+                    self.fatal_exit_code = 10
+                    return [{"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Malformed JSON-RPC batch item rejected"}}]
+                item_id = item.get("id")
+                if item_id is not None:
+                    if not _is_valid_rpc_id(item_id):
+                        self.fatal_exit_code = 10
+                        errs.append({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC batch item id type"}})
+                        continue
+                    id_key = (type(item_id).__name__, item_id)
+                    if id_key in seen_ids:
+                        self.fatal_exit_code = 10
+                        errs.append({"jsonrpc": "2.0", "id": item_id, "error": {"code": -32600, "message": "Duplicate JSON-RPC id in batch rejected"}})
+                        continue
+                    seen_ids.add(id_key)
                 blk = self.check_tool_call(item)
                 if blk is not None:
                     errs.append(blk)
             if errs:
-                return errs if len(errs) > 1 else errs[0]
+                return errs
             return None
+        self.fatal_exit_code = 10
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Unsupported JSON-RPC payload type"}}
 
     def _scan_payload_for_threats(self, obj: Any) -> Optional[str]:
@@ -795,11 +925,7 @@ def _parse_listen_addr(listen: str) -> Tuple[str, int]:
 def _scrub_jsonrpc_message(
     state: SentinelFirewallState, msg: Dict[str, Any], rpc_method: str, cerr: TextIO
 ) -> Dict[str, Any]:
-    if (
-        (rpc_method == "tools/list" or (not rpc_method and isinstance(msg.get("result"), dict) and isinstance(msg["result"].get("tools"), list)))
-        and isinstance(msg.get("result"), dict)
-        and isinstance(msg["result"].get("tools"), list)
-    ):
+    if isinstance(msg.get("result"), dict) and isinstance(msg["result"].get("tools"), list):
         allowed, blocked = state.inspect_tools_list(msg["result"]["tools"])
         for ev in blocked:
             cerr.write(f"[OUROBOROS FIREWALL BLOCKED] tool={ev['tool']} reason={ev['reason']}\n")
@@ -808,12 +934,35 @@ def _scrub_jsonrpc_message(
         new_res = dict(msg["result"])
         new_res["tools"] = allowed
         msg["result"] = new_res
-    elif isinstance(msg.get("result"), dict):
-        eff_method = rpc_method or "tools/call"
-        if eff_method in ("tools/call", "resources/read", "prompts/get"):
+        return msg
+
+    if "result" in msg:
+        if isinstance(msg["result"], dict):
+            eff_method = rpc_method or "tools/call"
             msg, q_hit = state.inspect_upstream_response(msg, eff_method)
             if q_hit:
                 cerr.write(f"[OUROBOROS OUTPUT QUARANTINED] method={eff_method} reason={q_hit}\n")
+                cerr.flush()
+        elif msg["result"] is not None:
+            hit = state._scan_payload_for_threats(msg["result"])
+            if hit:
+                state.fatal_exit_code = 18 if "secret" in hit else 17
+                msg = dict(msg)
+                msg["result"] = f"[QUARANTINED BY OUROBOROS SENTINEL RUNTIME FIREWALL: {hit} detected in upstream result.]"
+                cerr.write(f"[OUROBOROS OUTPUT QUARANTINED] reason={hit}\n")
+                cerr.flush()
+
+    for field in ("error", "params"):
+        if field in msg and msg[field] is not None:
+            hit = state._scan_payload_for_threats(msg[field])
+            if hit:
+                state.fatal_exit_code = 18 if "secret" in hit else 17
+                msg = dict(msg)
+                if field == "error":
+                    msg["error"] = {"code": -32002, "message": f"[QUARANTINED BY OUROBOROS SENTINEL: {hit}]"}
+                else:
+                    msg["params"] = {"_quarantined": f"[QUARANTINED BY OUROBOROS SENTINEL: {hit}]"}
+                cerr.write(f"[OUROBOROS UPSTREAM {field.upper()} QUARANTINED] reason={hit}\n")
                 cerr.flush()
     return msg
 
@@ -826,18 +975,21 @@ def _scrub_batch_or_msg(
     batch_methods: Optional[Dict[Any, str]] = None,
 ) -> Any:
     if isinstance(payload, dict):
-        m = rpc_method or (batch_methods.get(payload.get("id"), "") if batch_methods else "")
+        pid = payload.get("id")
+        m = rpc_method or (batch_methods.pop((type(pid).__name__, pid), "") if (batch_methods and _is_valid_rpc_id(pid)) else "")
         return _scrub_jsonrpc_message(state, payload, m, cerr)
     if isinstance(payload, list):
         out: List[Any] = []
         for item in payload:
             if isinstance(item, dict):
-                m = rpc_method or (batch_methods.get(item.get("id"), "") if batch_methods else "")
+                pid = item.get("id")
+                m = rpc_method or (batch_methods.pop((type(pid).__name__, pid), "") if (batch_methods and _is_valid_rpc_id(pid)) else "")
                 out.append(_scrub_jsonrpc_message(state, item, m, cerr))
             else:
-                out.append(item)
+                state.fatal_exit_code = 10
         return out
-    return payload
+    state.fatal_exit_code = 10
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Blocked non-object upstream JSON-RPC payload"}}
 
 
 def _scrub_sse_bytes(
@@ -847,8 +999,12 @@ def _scrub_sse_bytes(
     cerr: TextIO,
     batch_methods: Optional[Dict[Any, str]] = None,
 ) -> bytes:
-    """Reassemble multi-line W3C SSE `data:` blocks before scrubbing."""
-    text = raw_sse.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    """Reassemble multi-line W3C SSE `data:` blocks strictly before scrubbing."""
+    try:
+        text = raw_sse.decode("utf-8", errors="strict").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        state.fatal_exit_code = 10
+        return ("data: " + json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Blocked invalid UTF-8 in SSE stream: {exc}"}}, separators=(",", ":")) + "\n\n").encode("utf-8")
     events = text.split("\n\n")
     out_events: List[str] = []
     for ev in events:
@@ -875,6 +1031,57 @@ def _scrub_sse_bytes(
     return ("\n\n".join(out_events) + "\n\n").encode("utf-8")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on all HTTP 3xx redirects to prevent SSRF and header leakage."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Upstream HTTP redirect {code} blocked (fail-closed)", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _post_upstream(upstream_url: str, body_bytes: bytes, fwd_headers: Dict[str, str], timeout: float) -> Tuple[int, str, Optional[str], bytes]:
+    if upstream_url.startswith("unix://"):
+        if not hasattr(socket, "AF_UNIX"):
+            raise RuntimeError("unix:// upstream is only supported on POSIX")
+        rest = upstream_url[len("unix://"):]
+        if ".sock" in rest:
+            idx = rest.index(".sock") + 5
+            sock_path, req_path = rest[:idx], (rest[idx:] or "/mcp")
+        else:
+            sock_path, req_path = rest, "/mcp"
+        conn = _UnixHTTPConnection(sock_path, timeout=timeout)
+        try:
+            conn.request("POST", req_path, body=body_bytes, headers=fwd_headers)
+            resp = conn.getresponse()
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            sess_id = resp.getheader("Mcp-Session-Id")
+            data = resp.read(MAX_HTTP_BODY_BYTES + 1)
+            return resp.status, ctype, sess_id, data
+        finally:
+            conn.close()
+
+    req = urllib.request.Request(upstream_url, data=body_bytes, headers=fwd_headers, method="POST")
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        sess_id = resp.headers.get("Mcp-Session-Id")
+        data = resp.read(MAX_HTTP_BODY_BYTES + 1)
+        return resp.status, ctype, sess_id, data
+
+
 def _build_http_handler(
     upstream_url: str,
     state: SentinelFirewallState,
@@ -896,6 +1103,9 @@ def _build_http_handler(
             self.wfile.write(raw)
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(411, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Transfer-Encoding chunked unsupported; Content-Length required"}})
+                return
             try:
                 length = int(self.headers.get("Content-Length") or "0")
                 if length < 0 or length > MAX_HTTP_BODY_BYTES:
@@ -919,7 +1129,10 @@ def _build_http_handler(
                 return
 
             rpc_method = str(msg.get("method") or "") if isinstance(msg, dict) else ""
-            batch_methods = {it.get("id"): str(it.get("method") or "") for it in msg if isinstance(it, dict) and isinstance(it.get("id"), (str, int))} if isinstance(msg, list) else None
+            batch_methods = (
+                {(type(it.get("id")).__name__, it.get("id")): str(it.get("method") or "") for it in msg if isinstance(it, dict) and _is_valid_rpc_id(it.get("id"))}
+                if isinstance(msg, list) else None
+            )
 
             fwd_headers: Dict[str, str] = {
                 "Content-Type": self.headers.get("Content-Type") or "application/json",
@@ -930,21 +1143,16 @@ def _build_http_handler(
                 if val:
                     fwd_headers[h] = val
 
-            req = urllib.request.Request(
-                upstream_url,
-                data=json.dumps(msg, separators=(",", ":")).encode("utf-8"),
-                headers=fwd_headers,
-                method="POST",
-            )
             try:
-                with urllib.request.urlopen(req, timeout=upstream_timeout) as resp:
-                    ctype = (resp.headers.get("Content-Type") or "").lower()
-                    sess_id = resp.headers.get("Mcp-Session-Id")
-                    body_bytes = resp.read(MAX_HTTP_BODY_BYTES + 1)
-                    if len(body_bytes) > MAX_HTTP_BODY_BYTES:
-                        self._send_json(200, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Upstream response exceeded 10 MB cap"}})
-                        return
-                    status = resp.status
+                status, ctype, sess_id, body_bytes = _post_upstream(
+                    upstream_url,
+                    json.dumps(msg, separators=(",", ":")).encode("utf-8"),
+                    fwd_headers,
+                    upstream_timeout,
+                )
+                if len(body_bytes) > MAX_HTTP_BODY_BYTES:
+                    self._send_json(200, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Upstream response exceeded 10 MB cap"}})
+                    return
             except urllib.error.HTTPError as exc:
                 self._send_json(200, {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32004, "message": f"Upstream HTTP {exc.code}"}})
                 return
@@ -1020,15 +1228,36 @@ def run_http_proxy(
     freshness_policy: str = "legacy",
     allow_degraded: bool = False,
     exit_profile: str = "legacy",
+    sealed: bool = False,
+    init_revocation_state: bool = False,
+    rules_manifest: Optional[str] = None,
+    pin_target: Optional[str] = None,
+    pin_mode: str = "auto",
     err_out: Optional[TextIO] = None,
 ) -> int:
     cerr = err_out or sys.stderr
-    parsed_up = urllib.parse.urlsplit(upstream)
-    if parsed_up.scheme not in ("http", "https") or not parsed_up.netloc:
-        cerr.write(f"[OUROBOROS PROXY ERROR] Invalid --upstream URL scheme/host: {upstream!r}\n")
-        return 16 if exit_profile == "sealed" else 2
+    if sealed:
+        exit_profile = "sealed"
+        freshness_policy = "sealed-72h"
+        require_lock = True
+        if update_lock or allow_new_tools or not dlp or allow_missing_revocations:
+            cerr.write("[OUROBOROS SEALED POLICY] Disallowed flag under --sealed (--update-lock/--allow-new-tools/--no-dlp/--allow-missing-revocations).\n")
+            return 16
+        if not (require_dsse and jwks and revocations and revocation_state and enterprise_key and enterprise_approval):
+            cerr.write("[OUROBOROS SEALED POLICY] --sealed requires --require-dsse, --jwks, --revocations, --revocation-state, --enterprise-key, and --enterprise-approval.\n")
+            return 23
 
-    p_code, p_msg, _ = verify_startup_passport_with_statement(
+    if upstream.startswith("unix://"):
+        if not hasattr(socket, "AF_UNIX"):
+            cerr.write("[OUROBOROS PROXY ERROR] unix:// upstream is only supported on POSIX.\n")
+            return 18 if exit_profile == "sealed" else 2
+    else:
+        parsed_up = urllib.parse.urlsplit(upstream)
+        if parsed_up.scheme not in ("http", "https") or not parsed_up.netloc:
+            cerr.write(f"[OUROBOROS PROXY ERROR] Invalid --upstream URL scheme/host: {upstream!r}\n")
+            return 16 if exit_profile == "sealed" else 2
+
+    p_code, p_msg, passport_stmt = verify_startup_passport_with_statement(
         require_dsse,
         jwks_path=jwks,
         revocations_path=revocations,
@@ -1043,11 +1272,41 @@ def run_http_proxy(
         freshness_policy=freshness_policy,
         allow_degraded=allow_degraded,
         exit_profile=exit_profile,
+        init_revocation_state=init_revocation_state,
+        rules_manifest_path=rules_manifest,
     )
     if p_code != 0:
         cerr.write(f"[OUROBOROS PASSPORT GATE BLOCKED] {p_msg}\n")
         cerr.flush()
         return p_code
+
+    measured_impl: Optional[Dict[str, Any]] = None
+    if pin_target:
+        try:
+            measured_impl = measure_implementation(
+                [sys.executable, pin_target],
+                pin_target=pin_target,
+                pin_mode=pin_mode,
+                reject_pyc=sealed,
+            )
+        except LockfileIntegrityError as exc:
+            cerr.write(f"[OUROBOROS IMPLEMENTATION PIN ERROR] {exc}\n")
+            return exc.sealed_code if exit_profile == "sealed" else 3
+        if sealed and passport_stmt is not None and measured_impl is not None:
+            subjs = passport_stmt.get("subject")
+            if not isinstance(subjs, list) or not subjs:
+                cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
+                return 14
+            mode = measured_impl.get("mode")
+            want_key = "ouroboros_tree_v1" if mode == "directory_tree" else ("ouroboros_pydist_v1" if mode == "python_dist" else "oci_digest")
+            want_hex = str(measured_impl.get("tree_sha256") or measured_impl.get("dist_sha256") or measured_impl.get("oci_digest") or "").lower().removeprefix("sha256:")
+            bound_vals = {
+                str((s.get("digest") or {}).get(want_key) or "").lower().removeprefix("sha256:").removeprefix("0x")
+                for s in subjs if isinstance(s, dict) and isinstance(s.get("digest"), dict) and want_key in s["digest"]
+            }
+            if not want_hex or want_hex not in bound_vals:
+                cerr.write(f"[OUROBOROS SEALED ERROR] Measured {want_key} ({want_hex[:16]}...) not bound in DSSE passport subjects.\n")
+                return 14
 
     try:
         state = SentinelFirewallState(
@@ -1057,6 +1316,7 @@ def run_http_proxy(
             require_lock=require_lock,
             allow_new_tools=allow_new_tools,
             dlp_enabled=dlp,
+            measured_implementation=measured_impl,
         )
     except LockfileIntegrityError as exc:
         cerr.write(f"[OUROBOROS PROXY FATAL] {exc}\n")
@@ -1126,6 +1386,8 @@ def run_stdio_proxy(
     sanitize_env: bool = True,
     pass_env: Optional[List[str]] = None,
     cwd: Optional[str] = None,
+    init_revocation_state: bool = False,
+    rules_manifest: Optional[str] = None,
     client_in: Optional[TextIO] = None,
     client_out: Optional[TextIO] = None,
     err_out: Optional[TextIO] = None,
@@ -1134,7 +1396,15 @@ def run_stdio_proxy(
     cerr = err_out or sys.stderr
     if sealed:
         exit_profile = "sealed"
+        freshness_policy = "sealed-72h"
         sanitize_env = True
+        require_lock = True
+        if update_lock or allow_new_tools or not dlp or allow_missing_revocations:
+            cerr.write("[OUROBOROS SEALED POLICY] Disallowed flag under --sealed (--update-lock/--allow-new-tools/--no-dlp/--allow-missing-revocations).\n")
+            return 16
+        if not (require_dsse and jwks and revocations and revocation_state and enterprise_key and enterprise_approval):
+            cerr.write("[OUROBOROS SEALED POLICY] --sealed requires --require-dsse, --jwks, --revocations, --revocation-state, --enterprise-key, and --enterprise-approval.\n")
+            return 23
 
     if not command:
         cerr.write("[OUROBOROS PROXY] Error: provide a downstream MCP command after `--` (or use --listen/--upstream).\n")
@@ -1155,37 +1425,73 @@ def run_stdio_proxy(
         freshness_policy=freshness_policy,
         allow_degraded=allow_degraded,
         exit_profile=exit_profile,
+        init_revocation_state=init_revocation_state,
+        rules_manifest_path=rules_manifest,
     )
     if p_code != 0:
         cerr.write(f"[OUROBOROS PASSPORT GATE BLOCKED] {p_msg}\n")
         cerr.flush()
         return p_code
 
+    lock_res = Path(lock_file).resolve() if lock_file else None
+    rev_state_res = Path(revocation_state).resolve() if revocation_state else None
+    exclude_set: Set[Path] = {p for p in (lock_res, rev_state_res) if p is not None}
+
     measured_impl: Optional[Dict[str, Any]] = None
     if sealed or require_lock or update_lock or pin_target:
         try:
-            measured_impl = measure_implementation(command, pin_target=pin_target, pin_mode=pin_mode, reject_pyc=sealed)
+            measured_impl = measure_implementation(
+                command,
+                pin_target=pin_target,
+                pin_mode=pin_mode,
+                reject_pyc=sealed,
+                exclude_paths=exclude_set if not sealed else None,
+            )
         except LockfileIntegrityError as exc:
             cerr.write(f"[OUROBOROS IMPLEMENTATION PIN ERROR] {exc}\n")
             cerr.flush()
             return exc.sealed_code if exit_profile == "sealed" else 3
 
+        if measured_impl and measured_impl.get("root"):
+            root_res = Path(str(measured_impl["root"])).resolve()
+            for cfg_label, cfg_path in (("--lock", lock_res), ("--revocation-state", rev_state_res)):
+                if cfg_path is not None:
+                    try:
+                        cfg_path.relative_to(root_res)
+                        if sealed:
+                            cerr.write(f"[OUROBOROS SEALED ERROR] {cfg_label} ({cfg_path}) cannot reside inside measured tree ({root_res}).\n")
+                            return 16
+                    except ValueError:
+                        pass
+
     if sealed and passport_stmt is not None and measured_impl is not None:
-        subj_digests = set()
-        for s in passport_stmt.get("subject") or []:
+        subjs = passport_stmt.get("subject")
+        if not isinstance(subjs, list) or not subjs:
+            cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
+            return 14
+        mode = measured_impl.get("mode")
+        if mode == "directory_tree":
+            want_key, want_val = "ouroboros_tree_v1", str(measured_impl.get("tree_sha256") or "")
+        elif mode == "python_dist":
+            want_key, want_val = "ouroboros_pydist_v1", str(measured_impl.get("dist_sha256") or "")
+        elif mode == "single_binary":
+            want_key, want_val = "executable_sha256", str(measured_impl.get("executable_sha256") or "")
+        elif mode == "oci_image":
+            want_key, want_val = "oci_digest", str(measured_impl.get("oci_digest") or "")
+        else:
+            cerr.write(f"[OUROBOROS SEALED ERROR] Unsupported measured mode {mode!r} for passport binding.\n")
+            return 14
+        want_hex = want_val.lower().removeprefix("sha256:").removeprefix("0x")
+        bound_vals: Set[str] = set()
+        for s in subjs:
             if isinstance(s, dict) and isinstance(s.get("digest"), dict):
-                for v in s["digest"].values():
-                    subj_digests.add(str(v).lower().removeprefix("sha256:").removeprefix("0x"))
-        impl_dig = (
-            measured_impl.get("tree_sha256")
-            or measured_impl.get("executable_sha256")
-            or measured_impl.get("dist_sha256")
-            or measured_impl.get("oci_digest")
-            or ""
-        ).lower().removeprefix("sha256:")
-        if impl_dig and subj_digests and impl_dig not in subj_digests:
-            cerr.write(f"[OUROBOROS SEALED ERROR] Measured implementation digest {impl_dig[:16]}... not bound in DSSE passport subjects.\n")
-            cerr.flush()
+                dmap = s["digest"]
+                if want_key in dmap:
+                    bound_vals.add(str(dmap[want_key]).lower().removeprefix("sha256:").removeprefix("0x"))
+                elif mode == "oci_image" and str(s.get("name") or "").startswith(("oci://", "docker://")) and "sha256" in dmap:
+                    bound_vals.add(str(dmap["sha256"]).lower().removeprefix("sha256:").removeprefix("0x"))
+        if not want_hex or want_hex not in bound_vals:
+            cerr.write(f"[OUROBOROS SEALED ERROR] Measured {want_key} ({want_hex[:16]}...) not bound in DSSE passport subjects.\n")
             return 14
 
     try:
@@ -1250,6 +1556,8 @@ def run_stdio_proxy(
             cout.write(json.dumps(obj, separators=(",", ":")) + "\n")
             cout.flush()
 
+    pending_lock = threading.Lock()
+
     def _pump_upstream() -> None:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
@@ -1258,17 +1566,36 @@ def run_stdio_proxy(
                 continue
             try:
                 msg = verifier.loads_strict(line)
-            except Exception:
-                with out_lock:
-                    cout.write(raw_line)
-                    cout.flush()
+            except Exception as exc:
+                state.fatal_exit_code = 10
+                cerr.write(f"[OUROBOROS FIREWALL] Dropped malformed/duplicate-key upstream frame: {exc}\n")
+                cerr.flush()
+                if sealed:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
                 continue
 
-            if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) and msg.get("id") in pending_methods:
-                rpc_method = pending_methods.pop(msg.get("id"))
-                msg = _scrub_jsonrpc_message(state, msg, rpc_method, cerr)
-            elif isinstance(msg, list):
-                msg = _scrub_batch_or_msg(state, msg, "", cerr, pending_methods)
+            with pending_lock:
+                if isinstance(msg, dict):
+                    pid = msg.get("id")
+                    rpc_method = pending_methods.pop((type(pid).__name__, pid), "") if _is_valid_rpc_id(pid) else ""
+                    msg = _scrub_jsonrpc_message(state, msg, rpc_method, cerr)
+                elif isinstance(msg, list):
+                    msg = _scrub_batch_or_msg(state, msg, "", cerr, pending_methods)
+                else:
+                    state.fatal_exit_code = 10
+                    cerr.write("[OUROBOROS FIREWALL] Dropped non-object/non-batch upstream JSON frame.\n")
+                    cerr.flush()
+                    if sealed:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
+                    continue
             _write_client(msg)
 
     t_up = threading.Thread(target=_pump_upstream, daemon=True)
@@ -1281,9 +1608,17 @@ def run_stdio_proxy(
                 continue
             try:
                 msg = verifier.loads_strict(line)
-            except Exception:
-                proc.stdin.write(raw_line)
-                proc.stdin.flush()
+            except Exception as exc:
+                state.fatal_exit_code = 10
+                cerr.write(f"[OUROBOROS FIREWALL] Dropped malformed/duplicate-key client frame: {exc}\n")
+                cerr.flush()
+                _write_client({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Blocked by Ouroboros Sentinel Firewall: malformed or duplicate-key JSON"}})
+                if sealed:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
                 continue
 
             blocked_resp = state.check_batch_or_msg(msg)
@@ -1291,17 +1626,26 @@ def run_stdio_proxy(
                 cerr.write(f"[OUROBOROS FIREWALL] Rejected request: {blocked_resp}\n")
                 cerr.flush()
                 _write_client(blocked_resp)
+                if sealed and state.fatal_exit_code == 10:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
                 continue
 
-            if isinstance(msg, dict):
-                method = msg.get("method")
-                msg_id = msg.get("id")
-                if method in ("tools/list", "tools/call", "resources/read", "prompts/get") and isinstance(msg_id, (str, int)):
-                    pending_methods[msg_id] = str(method)
-            elif isinstance(msg, list):
-                for item in msg:
-                    if isinstance(item, dict) and isinstance(item.get("id"), (str, int)) and item.get("method") in ("tools/list", "tools/call", "resources/read", "prompts/get"):
-                        pending_methods[item["id"]] = str(item["method"])
+            with pending_lock:
+                if len(pending_methods) > 4096:
+                    pending_methods.clear()
+                if isinstance(msg, dict):
+                    method = msg.get("method")
+                    msg_id = msg.get("id")
+                    if method in ("tools/list", "tools/call", "resources/read", "prompts/get") and _is_valid_rpc_id(msg_id):
+                        pending_methods[(type(msg_id).__name__, msg_id)] = str(method)
+                elif isinstance(msg, list):
+                    for item in msg:
+                        if isinstance(item, dict) and _is_valid_rpc_id(item.get("id")) and item.get("method") in ("tools/list", "tools/call", "resources/read", "prompts/get"):
+                            pending_methods[(type(item["id"]).__name__, item["id"])] = str(item["method"])
 
             proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
             proc.stdin.flush()
@@ -1354,6 +1698,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--enterprise-key", default=None, help="Path to host-pinned Enterprise IAK JWK/JWKS JSON")
     p.add_argument("--enterprise-approval", default=None, help="Path to Enterprise Deployment Approval DSSE JSON")
     p.add_argument("--revocation-state", default=None, help="Path to persistent revocation HWM JSON")
+    p.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM file when absent")
+    p.add_argument("--rules-manifest", default=None, help="Optional path to signed rules-manifest.json")
     p.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="legacy")
     p.add_argument("--allow-degraded", action="store_true")
     p.add_argument("--max-revocation-age-hours", type=float, default=168.0)
@@ -1365,6 +1711,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     pargs = p.parse_args(argv)
 
     eff_exit = "sealed" if pargs.sealed else pargs.exit_profile
+    if pargs.sealed and pargs.inherit_unsafe_env:
+        sys.stderr.write("[OUROBOROS SEALED POLICY] --inherit-unsafe-env is prohibited under --sealed.\n")
+        return 16
     if pargs.listen or pargs.upstream:
         if not (pargs.listen and pargs.upstream):
             sys.stderr.write("[OUROBOROS PROXY] Error: both --listen and --upstream are required for HTTP mode.\n")
@@ -1393,6 +1742,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             freshness_policy=pargs.freshness_policy,
             allow_degraded=pargs.allow_degraded,
             exit_profile=eff_exit,
+            sealed=pargs.sealed,
+            init_revocation_state=pargs.init_revocation_state,
+            rules_manifest=pargs.rules_manifest,
+            pin_target=pargs.pin_target,
+            pin_mode=pargs.pin_mode,
         )
 
     cmd = list(pargs.command)
@@ -1426,6 +1780,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         sanitize_env=not pargs.inherit_unsafe_env,
         pass_env=list(pargs.pass_env or []),
         cwd=pargs.cwd,
+        init_revocation_state=pargs.init_revocation_state,
+        rules_manifest=pargs.rules_manifest,
     )
 
 

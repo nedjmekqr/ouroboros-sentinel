@@ -7,19 +7,19 @@ RequiresMountsFor=/opt/ouroboros /var/lib/ouroboros
 Type=simple
 User=os-proxy
 Group=os-proxy
+RuntimeDirectory=ouroboros
+RuntimeDirectoryMode=0750
 ExecStart=/opt/ouroboros/current/bin/sentinel-proxy \
   --listen unix:///run/ouroboros/proxy.sock \
-  --upstream http://127.0.0.1:9000/mcp \
+  --upstream unix:///run/ouroboros-backend/mcp.sock \
   --lock /etc/ouroboros/mcp-lock.json \
-  --require-lock \
+  --sealed \
   --require-dsse /var/lib/ouroboros/trust/passport.dsse.json \
   --jwks /var/lib/ouroboros/trust/jwks.json \
   --revocations /var/lib/ouroboros/trust/revocations.json \
   --enterprise-key /var/lib/ouroboros/trust/enterprise-iak.jwk.json \
   --enterprise-approval /var/lib/ouroboros/trust/enterprise-approval.dsse.json \
-  --revocation-state /var/lib/ouroboros/state/revocation-hwm.json \
-  --freshness-policy sealed-72h \
-  --exit-profile sealed
+  --revocation-state /var/lib/ouroboros/state/revocation-hwm.json
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
@@ -33,9 +33,9 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-ReadWritePaths=/run/ouroboros /var/lib/ouroboros/state
+ReadWritePaths=/run/ouroboros /var/lib/ouroboros/state /run/ouroboros-backend
 ReadOnlyPaths=/var/lib/ouroboros/trust /etc/ouroboros
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077

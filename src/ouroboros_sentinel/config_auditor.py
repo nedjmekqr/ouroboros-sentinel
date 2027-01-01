@@ -10,7 +10,7 @@ or Claude Code (`.mcp.json`) configurations for:
 
 from __future__ import annotations
 
-import json
+from . import verifier
 from pathlib import Path
 import re
 import urllib.request
@@ -91,7 +91,7 @@ def fetch_index_lookup(index_url: str = DEFAULT_INDEX_URL) -> Dict[str, Dict[str
             index_url, headers={"User-Agent": "Ouroboros-ConfigAuditor/3.11.3"}
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = verifier.loads_strict(resp.read().decode("utf-8"))
         for r in data.get("repositories", []):
             repo = str(r.get("repository", "")).lower()
             if repo:
@@ -279,7 +279,7 @@ def run_audit_mcp_config(
             all_passed = False
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = verifier.loads_strict(p.read_text(encoding="utf-8"))
         except Exception as exc:
             reports[str(p)] = {"error": f"Invalid JSON: {exc}"}
             all_passed = False

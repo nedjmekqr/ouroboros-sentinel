@@ -60,11 +60,13 @@ class TestProxyAndClientSecurity(unittest.TestCase):
     def test_2_require_lock_missing_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "missing-lock.json"
+            dummy_srv = Path(td) / "srv.py"
+            dummy_srv.write_text("print('hi')\n", encoding="utf-8")
             with self.assertRaises(proxy.LockfileIntegrityError):
                 proxy.SentinelFirewallState(lock_path=missing, require_lock=True)
             err_buf = io.StringIO()
             rc = proxy.run_stdio_proxy(
-                [sys.executable, "-c", "pass"],
+                [sys.executable, str(dummy_srv)],
                 lock_file=str(missing),
                 require_lock=True,
                 err_out=err_buf,

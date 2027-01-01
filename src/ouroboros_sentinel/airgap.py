@@ -227,6 +227,7 @@ def verify_airgap_bundle(
     allow_degraded: bool = False,
     exit_profile: str = "sealed",
     now: float | None = None,
+    init_revocation_state: bool = False,
 ) -> tuple[int, str]:
     """Verify a .osb.tar.gz (or directory) air-gap bundle strictly in memory without extractall()."""
     try:
@@ -287,10 +288,12 @@ def verify_airgap_bundle(
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}"
 
-    combined_keys = {"keys": list(jwks.get("keys", [])) + (list(ent_jwks.get("keys", [])) if ent_jwks else [])}
-    ok, err, m_stmt, _, _, m_kid, _ = verifier.verify_dsse_envelope(manifest_dsse, combined_keys)
+    manifest_trust = ent_jwks if ent_jwks is not None else jwks
+    ok, err, m_stmt, _, _, m_kid, _ = verifier.verify_dsse_envelope(manifest_dsse, manifest_trust)
     if not ok or m_stmt is None:
         return (11 if exit_profile == "sealed" else 2), f"MANIFEST_SIGNATURE_INVALID: {err}"
+    if m_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/airgap-bundle/v1":
+        return (10 if exit_profile == "sealed" else 2), "SCHEMA_OR_SERIALIZATION_INVALID: unexpected air-gap manifest predicateType"
 
     m_files = ((m_stmt.get("predicate") or {}).get("files")) or []
     declared_paths = set()
@@ -318,6 +321,11 @@ def verify_airgap_bundle(
             if "enterprise-approval.dsse.json" in raw_files
             else None
         )
+        rules_manifest = (
+            verifier.loads_strict(raw_files["rules-manifest.json"].decode("utf-8"))
+            if "rules-manifest.json" in raw_files
+            else None
+        )
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}"
 
@@ -326,7 +334,7 @@ def verify_airgap_bundle(
             if isinstance(rk, dict) and rk.get("kid") == m_kid:
                 return (13 if exit_profile == "sealed" else 4), f"REVOKED: manifest signing key '{m_kid}' is revoked"
 
-    code, msg, _ = verifier.verify_bundle(
+    code, msg, stmt = verifier.verify_bundle(
         passport,
         jwks,
         revocations,
@@ -337,8 +345,64 @@ def verify_airgap_bundle(
         freshness_policy=freshness_policy,
         allow_degraded=allow_degraded,
         exit_profile=exit_profile,
+        init_revocation_state=init_revocation_state,
+        rules_manifest=rules_manifest,
     )
+    if code != 0 or stmt is None:
+        return code, msg
+
+    # Bind every bundled artifact under artifacts/* to a passport subject digest
+    bound_digests: set[str] = set()
+    for s in stmt.get("subject") or []:
+        if isinstance(s, dict) and isinstance(s.get("digest"), dict):
+            for v in s["digest"].values():
+                bound_digests.add(str(v).lower().removeprefix("sha256:").removeprefix("0x"))
+    for rel, blob in raw_files.items():
+        if rel.startswith("artifacts/"):
+            a256 = hashlib.sha256(blob).hexdigest()
+            a512 = hashlib.sha512(blob).hexdigest()
+            if a256 not in bound_digests and a512 not in bound_digests:
+                return (14 if exit_profile == "sealed" else 5), f"ARTIFACT_MISMATCH: bundled artifact {rel} not bound in passport subjects"
     return code, msg
+
+
+def _verify_multi_sig_dsse(
+    envelope: dict[str, Any],
+    jwks: dict[str, Any],
+    *,
+    min_distinct_kids: int = 2,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    if not isinstance(envelope, dict) or not isinstance(jwks, dict):
+        return False, "malformed DSSE or JWKS", None
+    keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
+    pt = envelope.get("payloadType")
+    pb64 = envelope.get("payload")
+    sigs = envelope.get("signatures") or []
+    if pt != "application/vnd.in-toto+json" or not isinstance(pb64, str) or not isinstance(sigs, list):
+        return False, "invalid DSSE payloadType or signatures", None
+    try:
+        pbytes = base64.b64decode(pb64, validate=True)
+        stmt = verifier.loads_strict(pbytes.decode("utf-8"))
+    except Exception as exc:
+        return False, f"invalid DSSE payload: {exc}", None
+    pae = verifier.dsse_pae(pt, pbytes)
+    valid_kids: set[str] = set()
+    for entry in sigs:
+        if not isinstance(entry, dict):
+            continue
+        kid = str(entry.get("keyid") or "")
+        jwk = keys_by_kid.get(kid)
+        if not jwk:
+            continue
+        try:
+            raw_sig = base64.b64decode(entry["sig"], validate=True)
+        except Exception:
+            continue
+        if verifier.verify_es256(pae, raw_sig, jwk):
+            valid_kids.add(kid)
+    if len(valid_kids) < min_distinct_kids:
+        return False, f"requires {min_distinct_kids} distinct valid keyid signatures (got {len(valid_kids)})", None
+    return True, "OK", stmt
 
 
 def verify_promotion_transition(
@@ -347,33 +411,53 @@ def verify_promotion_transition(
     *,
     enterprise_jwks: dict[str, Any] | None = None,
     candidate_envelope: dict[str, Any] | None = None,
+    current_envelope: dict[str, Any] | None = None,
     break_glass_envelope: dict[str, Any] | None = None,
     state_out_path: Path | None = None,
+    init_promotion: bool = False,
+    now: float | None = None,
 ) -> tuple[int, str]:
     """Verify Schema E monotonic promotion / anti-rollback state transition (returns §7 exit codes)."""
-    if enterprise_jwks is not None and candidate_envelope is not None:
-        ok, err, stmt, _, _, _, _ = verifier.verify_dsse_envelope(candidate_envelope, enterprise_jwks)
-        if not ok or stmt is None:
-            return 11 if "SIGNATURE" in err else 12, f"PROMOTION_SIGNATURE_INVALID: {err}"
-        cand = stmt.get("predicate") or stmt
-    else:
-        cand = candidate_state
+    now_ts = time.time() if now is None else float(now)
+    if enterprise_jwks is None or candidate_envelope is None:
+        return 11, "PROMOTION_SIGNATURE_INVALID: --candidate must be a DSSE envelope verified against --enterprise-key"
+
+    ok, err, stmt, _, _, _, _ = verifier.verify_dsse_envelope(candidate_envelope, enterprise_jwks)
+    if not ok or stmt is None:
+        return 11 if "SIGNATURE" in err else 12, f"PROMOTION_SIGNATURE_INVALID: {err}"
+    if stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
+        return 10, "SCHEMA_OR_SERIALIZATION_INVALID: candidate missing promotion-state/v1 predicateType"
+    cand = stmt.get("predicate") or {}
+
+    cur: dict[str, Any] | None = None
+    if current_envelope is not None:
+        c_ok, c_err, c_stmt, _, _, _, _ = verifier.verify_dsse_envelope(current_envelope, enterprise_jwks)
+        if not c_ok or c_stmt is None:
+            return 11 if "SIGNATURE" in c_err else 12, f"PROMOTION_SIGNATURE_INVALID: current state invalid ({c_err})"
+        if c_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
+            return 10, "SCHEMA_OR_SERIALIZATION_INVALID: current state missing promotion-state/v1 predicateType"
+        cur = c_stmt.get("predicate") or {}
+    elif current_state is not None:
+        return 11, "PROMOTION_SIGNATURE_INVALID: --current must be an enterprise-signed DSSE envelope"
+    elif not init_promotion:
+        return 22, "STATE_MISSING: current promotion state missing; pass --init-promotion to initialize"
 
     req_keys = ("promotion_sequence", "release_sequence", "approval_sequence", "active_slot", "active_version", "minimum_permitted_release_sequence", "last_revocation_sequence")
     for k in req_keys:
         if k not in cand:
             return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: missing {k}"
 
-    if current_state is not None:
+    if cur is not None:
         c_prom = int(cand["promotion_sequence"])
-        o_prom = int(current_state["promotion_sequence"])
+        o_prom = int(cur["promotion_sequence"])
         c_rel = int(cand["release_sequence"])
-        o_rel = int(current_state["release_sequence"])
-        o_min_rel = int(current_state["minimum_permitted_release_sequence"])
+        o_rel = int(cur["release_sequence"])
+        o_min_rel = int(cur["minimum_permitted_release_sequence"])
         c_app = int(cand["approval_sequence"])
-        o_app = int(current_state["approval_sequence"])
+        o_app = int(cur["approval_sequence"])
         c_rev = int(cand["last_revocation_sequence"])
-        o_rev = int(current_state["last_revocation_sequence"])
+        o_rev = int(cur["last_revocation_sequence"])
+        used_bg_ids = set(str(x) for x in (cur.get("used_break_glass_ids") or []) if str(x).strip())
 
         bg = cand.get("break_glass") or {}
         is_break_glass = bool(isinstance(bg, dict) and bg.get("used"))
@@ -388,20 +472,34 @@ def verify_promotion_transition(
         if c_rel < o_min_rel or c_rel < o_rel:
             if not is_break_glass:
                 return 15, f"ANTI_ROLLBACK_VIOLATION: release_sequence {c_rel} < HWM {max(o_rel, o_min_rel)}"
-            if not break_glass_envelope or not enterprise_jwks:
+            if not break_glass_envelope:
                 return 25, "RECOVERY_AUTH_INVALID: break-glass downgrade requires signed recovery authorization"
-            bg_ok, bg_err, bg_stmt, _, _, _, _ = verifier.verify_dsse_envelope(break_glass_envelope, enterprise_jwks)
+            bg_ok, bg_err, bg_stmt = _verify_multi_sig_dsse(break_glass_envelope, enterprise_jwks, min_distinct_kids=2)
             if not bg_ok or bg_stmt is None:
                 return 25, f"RECOVERY_AUTH_INVALID: {bg_err}"
+            if bg_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/break-glass/v1":
+                return 25, "RECOVERY_AUTH_INVALID: unexpected break-glass predicateType"
             bg_pred = bg_stmt.get("predicate") or {}
+            auth_id = str(bg_pred.get("authorization_id") or "").strip()
+            if not auth_id or auth_id in used_bg_ids:
+                return 25, f"RECOVERY_AUTH_INVALID: missing or replayed authorization_id {auth_id!r}"
+            bg_na = bg_pred.get("not_after")
+            if isinstance(bg_na, bool) or not isinstance(bg_na, (int, float)) or now_ts > float(bg_na):
+                return 25, "RECOVERY_AUTH_INVALID: break-glass authorization expired or missing not_after"
             custodians = bg_pred.get("custodians") or []
             t_prom = bg_pred.get("target_promotion_sequence")
-            if len({str(c) for c in custodians if str(c).strip()}) < 2 or int(bg_pred.get("target_release_sequence") or 0) != c_rel or (t_prom is not None and int(t_prom) != c_prom):
+            if (
+                len({str(c) for c in custodians if str(c).strip()}) < 2
+                or int(bg_pred.get("target_release_sequence") or 0) != c_rel
+                or isinstance(t_prom, bool)
+                or not isinstance(t_prom, int)
+                or t_prom != c_prom
+            ):
                 return 25, "RECOVERY_AUTH_INVALID: break-glass requires 2 custodians and exact target sequences"
 
     if state_out_path is not None:
         try:
-            verifier.atomic_write_json(state_out_path, cand)
+            verifier.atomic_write_json(state_out_path, candidate_envelope)
         except Exception as exc:
             return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
     return 0, f"PROMOTION_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"

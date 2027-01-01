@@ -196,6 +196,19 @@ def verify_revocations_manifest(
     return True, "OK"
 
 
+def _reject_dup_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key rejected: {k!r}")
+        out[k] = v
+    return out
+
+
+def _loads_strict(raw: str):
+    return json.loads(raw, object_pairs_hook=_reject_dup_keys)
+
+
 def verify_bundle(
     bundle: dict[str, Any],
     jwks: dict[str, Any],
@@ -222,7 +235,7 @@ def verify_bundle(
 
     try:
         payload_bytes = base64.b64decode(payload_b64)
-        statement = json.loads(payload_bytes.decode("utf-8"))
+        statement = _loads_strict(payload_bytes.decode("utf-8"))
     except Exception as exc:
         return (2, f"SIGNATURE_INVALID: invalid payload encoding ({exc})", None)
 
@@ -348,9 +361,9 @@ def main(argv: list[str] | None = None) -> int:
         print("REVOCATION_LIST_REQUIRED: pass --revocations <path> (or --allow-missing-revocations)")
         return 4
 
-    bundle = json.loads(Path(args.bundle).read_text(encoding="utf-8"))
-    jwks = json.loads(Path(args.jwks).read_text(encoding="utf-8"))
-    revocations = json.loads(Path(args.revocations).read_text(encoding="utf-8")) if args.revocations else None
+    bundle = _loads_strict(Path(args.bundle).read_text(encoding="utf-8"))
+    jwks = _loads_strict(Path(args.jwks).read_text(encoding="utf-8"))
+    revocations = _loads_strict(Path(args.revocations).read_text(encoding="utf-8")) if args.revocations else None
 
     code, msg, _ = verify_bundle(
         bundle,

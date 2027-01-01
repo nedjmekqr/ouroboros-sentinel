@@ -5,13 +5,17 @@ metadata:
   labels:
     app: sealed-mcp-workload
 spec:
+  automountServiceAccountToken: false
   securityContext:
     runAsNonRoot: true
+    runAsUser: 10040
+    runAsGroup: 10040
+    fsGroup: 10040
     seccompProfile:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      image: python:3.12-slim
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.1
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -27,22 +31,65 @@ spec:
         - --revocations
         - /trust/revocations.json
         - --enterprise-key
-        - /trust/enterprise-iak.jwk.json
+        - /enterprise/enterprise-iak.jwk.json
         - --enterprise-approval
         - /trust/enterprise-approval.dsse.json
         - --revocation-state
         - /state/revocation-hwm.json
-        - --freshness-policy
-        - sealed-72h
-        - --exit-profile
-        - sealed
+        - --expected-artifact-sha256
+        - REPLACE_WITH_VERIFIED_OCI_DIGEST_HEX
+        - --sealed
       volumeMounts:
         - name: trust-material
           mountPath: /trust
           readOnly: true
+        - name: enterprise-key-secret
+          mountPath: /enterprise
+          readOnly: true
         - name: hwm-state
           mountPath: /state
   containers:
+    - name: ouroboros-proxy
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      command:
+        - sentinel-proxy
+        - --listen
+        - 127.0.0.1:8787
+        - --upstream
+        - unix:///run/mcp/backend.sock
+        - --lock
+        - /etc/ouroboros/mcp-lock.json
+        - --sealed
+        - --require-dsse
+        - /trust/passport.dsse.json
+        - --jwks
+        - /trust/jwks.json
+        - --revocations
+        - /trust/revocations.json
+        - --enterprise-key
+        - /enterprise/enterprise-iak.jwk.json
+        - --enterprise-approval
+        - /trust/enterprise-approval.dsse.json
+        - --revocation-state
+        - /state/revocation-hwm.json
+      ports:
+        - containerPort: 8787
+      volumeMounts:
+        - name: trust-material
+          mountPath: /trust
+          readOnly: true
+        - name: enterprise-key-secret
+          mountPath: /enterprise
+          readOnly: true
+        - name: hwm-state
+          mountPath: /state
+        - name: mcp-uds
+          mountPath: /run/mcp
     - name: mcp-server
       image: registry.local/mcp/server@sha256:REPLACE_WITH_VERIFIED_DIGEST
       securityContext:
@@ -50,10 +97,34 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
+      volumeMounts:
+        - name: mcp-uds
+          mountPath: /run/mcp
   volumes:
     - name: trust-material
       configMap:
         name: ouroboros-trust-bundle
+    - name: enterprise-key-secret
+      secret:
+        secretName: ouroboros-enterprise-iak
     - name: hwm-state
       persistentVolumeClaim:
         claimName: ouroboros-hwm-pvc
+    - name: mcp-uds
+      emptyDir:
+        medium: Memory
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sealed-mcp-deny-direct
+spec:
+  podSelector:
+    matchLabels:
+      app: sealed-mcp-workload
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8787
+  egress: []

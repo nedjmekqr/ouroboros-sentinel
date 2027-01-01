@@ -4,18 +4,20 @@
   "syscalls": [
     {
       "names": [
-        "read", "write", "openat", "close", "fstat", "newfstatat", "lseek",
-        "mmap", "mprotect", "munmap", "brk", "rt_sigaction", "rt_sigprocmask",
+        "read", "write", "openat", "close", "fstat", "newfstatat", "statx", "lseek",
+        "mmap", "mprotect", "munmap", "madvise", "brk", "rt_sigaction", "rt_sigprocmask",
         "rt_sigreturn", "ioctl", "pread64", "pwrite64", "readv", "writev",
-        "access", "pipe2", "dup", "dup2", "dup3", "getpid", "getuid", "geteuid",
-        "getgid", "getegid", "socket", "connect", "accept4", "sendto", "recvfrom",
+        "access", "faccessat", "faccessat2", "pipe2", "dup", "dup2", "dup3",
+        "getpid", "gettid", "getuid", "geteuid", "getgid", "getegid",
+        "socket", "socketpair", "connect", "accept4", "sendto", "recvfrom",
         "recvmsg", "sendmsg", "shutdown", "bind", "listen", "getsockname",
         "getpeername", "setsockopt", "getsockopt", "clone", "clone3", "execve",
         "exit", "exit_group", "wait4", "uname", "fcntl", "flock", "fsync",
         "fdatasync", "getcwd", "readlinkat", "getdents64", "clock_gettime",
-        "clock_nanosleep", "nanosleep", "epoll_create1", "epoll_ctl", "epoll_wait",
-        "epoll_pwait", "eventfd2", "futex", "set_tid_address", "set_robust_list",
-        "rseq", "getrandom", "prlimit64", "arch_prctl", "sigaltstack"
+        "clock_nanosleep", "nanosleep", "poll", "ppoll", "epoll_create1",
+        "epoll_ctl", "epoll_wait", "epoll_pwait", "eventfd2", "futex",
+        "set_tid_address", "set_robust_list", "rseq", "getrandom", "prlimit64",
+        "arch_prctl", "sigaltstack", "sched_getaffinity"
       ],
       "action": "SCMP_ACT_ALLOW"
     },

@@ -89,9 +89,13 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_non_finite(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val!r}")
+
+
 def loads_strict(raw_text: str) -> Any:
-    """Parse JSON while rejecting duplicate object keys."""
-    return json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys)
+    """Parse JSON while rejecting duplicate object keys and non-finite constants."""
+    return json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_non_finite)
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -124,14 +128,29 @@ def _b64u_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + pad)
 
 
+def _decode_jwk_coord(val: Any) -> int | None:
+    """Strictly decode a 32-byte base64url P-256 coordinate (no '=' padding or whitespace)."""
+    if not isinstance(val, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", val):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(val + "=")
+    except Exception:
+        return None
+    if len(raw) != 32:
+        return None
+    return int.from_bytes(raw, "big")
+
+
 def _valid_p256_jwk(jwk: Any) -> bool:
-    return (
-        isinstance(jwk, dict)
-        and jwk.get("kty") == "EC"
-        and jwk.get("crv") == "P-256"
-        and isinstance(jwk.get("x"), str)
-        and isinstance(jwk.get("y"), str)
-    )
+    if not (isinstance(jwk, dict) and jwk.get("kty") == "EC" and jwk.get("crv") == "P-256"):
+        return False
+    qx = _decode_jwk_coord(jwk.get("x"))
+    qy = _decode_jwk_coord(jwk.get("y"))
+    if qx is None or qy is None:
+        return False
+    if not (0 <= qx < _P and 0 <= qy < _P):
+        return False
+    return (qy * qy - (qx * qx * qx + _A * qx + _B)) % _P == 0
 
 
 def _point_add(
@@ -309,7 +328,7 @@ def verify_revocations_manifest(
     require_sequence: bool = False,
 ) -> tuple[bool, str, int]:
     """Verify ES256 signature, SHA-256 digest, and optional monotonic v2 metadata of revocations.json."""
-    if not isinstance(revocations, dict) or revocations.get("schema") != "ouroboros.revocations.v1":
+    if not isinstance(revocations, dict) or revocations.get("schema") not in ("ouroboros.revocations.v1", "ouroboros.revocations.v2"):
         return False, "SIGNATURE_INVALID: invalid revocations.json schema", 10
     entries = revocations.get("entries")
     if not isinstance(entries, list):
@@ -348,6 +367,14 @@ def verify_revocations_manifest(
     if require_sequence and not has_seq:
         return False, "REVOCATION_ROLLBACK: revocations.json missing monotonic sequence for --revocation-state", 15
 
+    if require_sequence:
+        if revocations.get("schema") not in ("ouroboros.revocations.v1", "ouroboros.revocations.v2"):
+            return False, "SCHEMA_OR_SERIALIZATION_INVALID: invalid revocations.json schema", 10
+        if isinstance(revocations.get("valid_until"), bool) or not isinstance(revocations.get("valid_until"), int):
+            return False, "REVOCATION_ROLLBACK: revocations.json missing integer valid_until for v2", 15
+        if not isinstance(revocations.get("revoked_kids"), list):
+            return False, "REVOCATION_ROLLBACK: revocations.json missing revoked_kids list for v2", 15
+
     if has_seq:
         seq = revocations.get("sequence")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
@@ -373,16 +400,23 @@ def verify_revocations_manifest(
     return True, "OK", 0
 
 
-def _jwks_key_coordinates(jwks: dict[str, Any]) -> tuple[set[str], set[tuple[str, str]]]:
+def _jwks_key_coordinates(jwks: dict[str, Any]) -> tuple[set[str], set[tuple[int, int]], bool]:
     kids: set[str] = set()
-    coords: set[tuple[str, str]] = set()
+    coords: set[tuple[int, int]] = set()
+    has_dup_kid = False
     for k in jwks.get("keys", []) if isinstance(jwks, dict) else []:
         if isinstance(k, dict):
-            if k.get("kid"):
-                kids.add(str(k["kid"]))
-            if k.get("x") and k.get("y"):
-                coords.add((str(k["x"]), str(k["y"])))
-    return kids, coords
+            kid = k.get("kid")
+            if kid:
+                skid = str(kid)
+                if skid in kids:
+                    has_dup_kid = True
+                kids.add(skid)
+            qx = _decode_jwk_coord(k.get("x"))
+            qy = _decode_jwk_coord(k.get("y"))
+            if qx is not None and qy is not None:
+                coords.add((qx, qy))
+    return kids, coords, has_dup_kid
 
 
 def _verify_enterprise_approval(
@@ -400,8 +434,10 @@ def _verify_enterprise_approval(
     require_native_crypto: bool = False,
 ) -> tuple[bool, str, int, str]:
     """Verify enterprise DSSE co-signature and return (ok, msg, sealed_code, risk_class)."""
-    v_kids, v_coords = _jwks_key_coordinates(vendor_jwks)
-    e_kids, e_coords = _jwks_key_coordinates(enterprise_jwks)
+    v_kids, v_coords, v_dup = _jwks_key_coordinates(vendor_jwks)
+    e_kids, e_coords, e_dup = _jwks_key_coordinates(enterprise_jwks)
+    if v_dup or e_dup:
+        return False, "KEY_SEPARATION_VIOLATION: duplicate kid in JWKS", 12, ""
     if v_kids & e_kids or v_coords & e_coords:
         return False, "KEY_SEPARATION_VIOLATION: enterprise key overlaps vendor key", 12, ""
 
@@ -465,11 +501,24 @@ def _verify_enterprise_approval(
     return True, "OK", 0, risk_class
 
 
+def _read_boot_id() -> str:
+    boot_file = Path("/proc/sys/kernel/random/boot_id")
+    if boot_file.is_file():
+        try:
+            return boot_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return f"platform:{sys.platform}"
+
+
 def _check_and_update_revocation_hwm(
     revocations: dict[str, Any],
     state_path: Path,
     now_ts: float,
     statement_issued_at: float,
+    *,
+    init_state: bool = False,
+    require_existing_state: bool = False,
 ) -> tuple[bool, str, int]:
     """Verify monotonic sequence & anti-clock-rollback against persistent HWM state."""
     seq = int(revocations["sequence"])
@@ -483,14 +532,26 @@ def _check_and_update_revocation_hwm(
             hwm = loads_strict(state_path.read_text(encoding="utf-8"))
         except Exception as exc:
             return False, f"STATE_CORRUPT: unreadable revocation HWM ({exc})", 22
+    elif require_existing_state and not init_state:
+        return False, f"STATE_MISSING: revocation HWM state file missing ({state_path}); initialize explicitly with --init-revocation-state", 22
 
     high_seq = int(hwm.get("highest_sequence") or 0)
     high_digest = str(hwm.get("highest_snapshot_digest") or "")
     high_gen = int(hwm.get("highest_generated_at") or 0)
     prev_wall = float(hwm.get("max_observed_utc") or 0.0)
     prev_mono = float(hwm.get("last_monotonic_sec") or 0.0)
+    prev_boot = str(hwm.get("boot_id") or "")
     cum_mono = float(hwm.get("cumulative_monotonic_sec") or 0.0)
+    cur_boot = _read_boot_id()
     cur_mono = time.monotonic()
+
+    if prev_boot == cur_boot and prev_mono > 0 and cur_mono > prev_mono:
+        elapsed_mono = cur_mono - prev_mono
+        if now_ts < (prev_wall + elapsed_mono - 5.0):
+            return False, (
+                f"CLOCK_FREEZE_OR_ROLLBACK: wall clock advanced {now_ts - prev_wall:.1f}s "
+                f"< monotonic elapsed {elapsed_mono:.1f}s"
+            ), 19
 
     observed_floor = max(prev_wall, float(gen_at), float(statement_issued_at))
     if now_ts < observed_floor - 60.0:
@@ -508,9 +569,10 @@ def _check_and_update_revocation_hwm(
         if not prev_digest:
             return False, f"REVOCATION_CHAIN_BROKEN: missing previous_snapshot_digest on jump to seq {seq}", 15
 
-    delta_mono = (cur_mono - prev_mono) if (prev_mono > 0 and cur_mono >= prev_mono) else 0.0
+    delta_mono = (cur_mono - prev_mono) if (prev_boot == cur_boot and prev_mono > 0 and cur_mono >= prev_mono) else 0.0
     new_hwm = {
         "schema": "ouroboros.revocation_hwm.v1",
+        "boot_id": cur_boot,
         "highest_sequence": seq,
         "highest_snapshot_digest": snap_digest,
         "highest_generated_at": gen_at,
@@ -547,6 +609,8 @@ def verify_bundle(
     allow_degraded: bool = False,
     exit_profile: str = "legacy",
     min_approvers: int = 2,
+    init_revocation_state: bool = False,
+    rules_manifest: dict[str, Any] | None = None,
 ) -> tuple[int, str, dict[str, Any] | None]:
     now_ts = time.time() if now is None else float(now)
 
@@ -567,6 +631,47 @@ def verify_bundle(
     if not ok or statement is None or payload_bytes is None or payload_type is None or v_sig is None:
         return _ret(2, 12 if "UNKNOWN_KEY" in err else 11, err, None)
 
+    if payload_type != "application/vnd.in-toto+json":
+        return _ret(2, 10, f"SCHEMA_OR_SERIALIZATION_INVALID: unexpected DSSE payloadType {payload_type!r}", statement)
+    if statement.get("_type") != "https://in-toto.io/Statement/v1":
+        return _ret(2, 10, f"SCHEMA_OR_SERIALIZATION_INVALID: unexpected in-toto _type {statement.get('_type')!r}", statement)
+    v_ptype = statement.get("predicateType")
+    if v_ptype not in (
+        "https://ouroboros-sentinel.dev/schemas/mcp-trust/v1",
+        "https://ouroboros-sentinel.dev/attestation/v1",
+    ):
+        return _ret(2, 10, f"SCHEMA_OR_SERIALIZATION_INVALID: unexpected predicateType {v_ptype!r}", statement)
+
+    v_pred = statement.get("predicate")
+    if not isinstance(v_pred, dict):
+        return _ret(2, 10, "SCHEMA_OR_SERIALIZATION_INVALID: statement missing predicate object", statement)
+    raw_nonce = v_pred.get("nonce")
+    if isinstance(raw_nonce, bool) or not isinstance(raw_nonce, int) or raw_nonce < 1:
+        return _ret(2, 10, "SCHEMA_OR_SERIALIZATION_INVALID: predicate.nonce must be a positive integer", statement)
+    raw_issued = v_pred.get("issued_at")
+    if isinstance(raw_issued, bool) or not isinstance(raw_issued, (int, float)):
+        return _ret(2, 10, "SCHEMA_OR_SERIALIZATION_INVALID: non-numeric predicate.issued_at", statement)
+
+    if rules_manifest is not None:
+        rm_kid = rules_manifest.get("signing_kid")
+        rm_sig = rules_manifest.get("signature_b64u")
+        rm_dig = str(rules_manifest.get("rules_manifest_digest") or "")
+        keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
+        rm_jwk = keys_by_kid.get(rm_kid)
+        if not rm_jwk or not isinstance(rm_sig, str) or not rm_dig:
+            return _ret(2, 11, "SIGNATURE_INVALID: rules-manifest missing signing_kid, digest, or signature", statement)
+        try:
+            rm_raw_sig = _b64u_decode(rm_sig)
+        except Exception:
+            return _ret(2, 11, "SIGNATURE_INVALID: malformed rules-manifest signature", statement)
+        rm_msg = f"rules-manifest:ORS-1.1:{rm_dig}".encode("utf-8")
+        if not verify_es256(rm_msg, rm_raw_sig, rm_jwk, force_stdlib=force_stdlib, require_native_crypto=require_native_crypto):
+            return _ret(2, 11, "SIGNATURE_INVALID: rules-manifest ES256 signature verification failed", statement)
+        want_rm = rm_dig.lower().removeprefix("0x")
+        got_rm = str(v_pred.get("rules_manifest_digest") or "").lower().removeprefix("0x")
+        if not got_rm or got_rm != want_rm:
+            return _ret(5, 14, f"SUBJECT_MISMATCH: rules_manifest_digest mismatch (passport={got_rm or 'none'}, manifest={want_rm})", statement)
+
     if revocations is None:
         if not allow_missing_revocations:
             return _ret(4, 13, "REVOCATION_LIST_REQUIRED: pass revocations.json (or --allow-missing-revocations)", statement)
@@ -577,7 +682,11 @@ def verify_bundle(
                 jwks,
                 force_stdlib=force_stdlib,
                 require_native_crypto=require_native_crypto,
-                require_sequence=(revocation_state_path is not None),
+                require_sequence=(
+                    revocation_state_path is not None
+                    or exit_profile == "sealed"
+                    or freshness_policy == "sealed-72h"
+                ),
             )
         except RuntimeError as exc:
             return _ret(2, 22, str(exc), None)
@@ -590,12 +699,14 @@ def verify_bundle(
                     return _ret(4, 13, f"REVOKED: vendor signing key '{v_kid}' is revoked", statement)
 
         if revocation_state_path is not None:
-            raw_issued = (statement.get("predicate") or {}).get("issued_at") or 0
-            if isinstance(raw_issued, bool) or not isinstance(raw_issued, (int, float)):
-                return _ret(2, 10, "SCHEMA_OR_SERIALIZATION_INVALID: non-numeric predicate.issued_at", statement)
             stmt_issued = float(raw_issued)
             hwm_ok, hwm_err, hwm_sealed = _check_and_update_revocation_hwm(
-                revocations, revocation_state_path, now_ts, stmt_issued
+                revocations,
+                revocation_state_path,
+                now_ts,
+                stmt_issued,
+                init_state=init_revocation_state,
+                require_existing_state=(exit_profile == "sealed" or freshness_policy == "sealed-72h"),
             )
             if not hwm_ok:
                 return _ret(4, hwm_sealed, hwm_err, statement)
@@ -729,6 +840,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enterprise-key", help="Path to host-pinned Enterprise IAK JWK/JWKS JSON for dual-trust co-signing")
     parser.add_argument("--enterprise-approval", help="Path to Enterprise Deployment Approval DSSE JSON envelope")
     parser.add_argument("--revocation-state", help="Path to persistent revocation high-water mark JSON")
+    parser.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM state file when absent")
+    parser.add_argument("--rules-manifest", help="Optional path to signed rules-manifest.json to bind passport rules_manifest_digest")
+    parser.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (sealed-72h, sealed exit codes, dual-trust + HWM required)")
     parser.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="legacy")
     parser.add_argument("--allow-degraded", action="store_true", help="Allow 48-72h DEGRADED mode for low-risk enterprise approvals")
     parser.add_argument("--exit-profile", choices=("legacy", "sealed"), default="legacy")
@@ -761,6 +875,14 @@ def main(argv: list[str] | None = None) -> int:
             print(msg)
         return code
 
+    if args.sealed:
+        args.freshness_policy = "sealed-72h"
+        args.exit_profile = "sealed"
+        if args.allow_missing_revocations or args.allow_failed_audit:
+            return _emit(16, "SEALED_POLICY_VIOLATION: --sealed prohibits --allow-missing-revocations and --allow-failed-audit")
+        if not (args.revocations and args.revocation_state and args.enterprise_key and args.enterprise_approval):
+            return _emit(23, "SEALED_POLICY_VIOLATION: --sealed requires --revocations, --revocation-state, --enterprise-key, and --enterprise-approval")
+
     if not args.revocations and not args.allow_missing_revocations:
         code = 13 if args.exit_profile == "sealed" else 4
         return _emit(code, "REVOCATION_LIST_REQUIRED: pass --revocations <path> (or --allow-missing-revocations)")
@@ -772,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
         ent_raw = loads_strict(Path(args.enterprise_key).read_text(encoding="utf-8")) if args.enterprise_key else None
         ent_jwks = ({"keys": [ent_raw]} if (isinstance(ent_raw, dict) and "keys" not in ent_raw) else ent_raw)
         ent_approval = loads_strict(Path(args.enterprise_approval).read_text(encoding="utf-8")) if args.enterprise_approval else None
+        rules_manifest = loads_strict(Path(args.rules_manifest).read_text(encoding="utf-8")) if args.rules_manifest else None
     except Exception as exc:
         code = 10 if args.exit_profile == "sealed" else 2
         return _emit(code, f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}")
@@ -795,6 +918,8 @@ def main(argv: list[str] | None = None) -> int:
         freshness_policy=args.freshness_policy,
         allow_degraded=args.allow_degraded,
         exit_profile=args.exit_profile,
+        init_revocation_state=args.init_revocation_state,
+        rules_manifest=rules_manifest,
     )
     return _emit(code, msg)
 

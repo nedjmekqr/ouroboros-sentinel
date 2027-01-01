@@ -1,23 +1,28 @@
 [Unit]
 Description=Isolated Python MCP Backend (%i)
-After=ouroboros-proxy.service
+Before=ouroboros-proxy.service
 
 [Service]
 Type=simple
 User=mcp-%i
 Group=mcp-%i
+RuntimeDirectory=ouroboros-backend
+RuntimeDirectoryMode=0750
 Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONSAFEPATH=1
-ExecStart=/srv/mcp/%i/venv/bin/python -B -E -s -P /srv/mcp/%i/server.py
+ExecStart=/srv/mcp/%i/venv/bin/python -B -E -s -P /srv/mcp/%i/server.py --unix /run/ouroboros-backend/mcp.sock
 NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 MemoryDenyWriteExecute=yes
 ReadOnlyPaths=/srv/mcp/%i
-RestrictAddressFamilies=AF_UNIX AF_INET
+ReadWritePaths=/run/ouroboros-backend
+RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077

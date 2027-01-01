@@ -126,9 +126,19 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
             p = Path(td)
             art = p / "server.bin"
             art.write_bytes(b"clean-binary-v1")
-            (p / "passport.json").write_text(json.dumps(self.passport), encoding="utf-8")
+            art_sha = hashlib.sha256(b"clean-binary-v1").hexdigest()
+            # Bind artifact digest in passport subject
+            p_stmt = json.loads(base64.b64decode(self.passport["payload"]).decode("utf-8"))
+            p_stmt["subject"].append({"name": "artifacts/server.bin", "digest": {"sha256": art_sha}})
+            passport_bound = _sign_stmt(self.v_priv, "vendor-p256-v1", p_stmt)
+            approval_bound = airgap.create_enterprise_approval(
+                passport_bound, self.e_priv_jwk,
+                approvers=["alice@acme.corp", "bob@acme.corp"],
+                risk_class="low", minimum_revocation_sequence=185, now=self.now,
+            )
+            (p / "passport.json").write_text(json.dumps(passport_bound), encoding="utf-8")
             (p / "rev.json").write_text(json.dumps(self.rev1), encoding="utf-8")
-            (p / "app.json").write_text(json.dumps(self.approval), encoding="utf-8")
+            (p / "app.json").write_text(json.dumps(approval_bound), encoding="utf-8")
             (p / "jwks.json").write_text(json.dumps(self.v_jwks), encoding="utf-8")
             (p / "iak.json").write_text(json.dumps(self.e_jwks), encoding="utf-8")
             bundle_gz = p / "ok.osb.tar.gz"
@@ -136,7 +146,7 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
                 bundle_gz,
                 passport_path=p / "passport.json",
                 revocations_path=p / "rev.json",
-                priv_jwk=self.v_priv_jwk,
+                priv_jwk=self.e_priv_jwk,
                 enterprise_approval_path=p / "app.json",
                 artifacts=[art],
             )
@@ -180,7 +190,7 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             hwm = Path(td) / "rev_hwm.json"
             # Accept seq 185
-            rc1, msg1, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now, revocation_state_path=hwm, exit_profile="sealed")
+            rc1, msg1, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now, revocation_state_path=hwm, exit_profile="sealed", init_revocation_state=True)
             self.assertEqual(rc1, 0, msg1)
             # Idempotent exact replay -> Exit 0
             rc_idem, _, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now + 10, revocation_state_path=hwm, exit_profile="sealed")
@@ -252,7 +262,8 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
                 [sys.executable, str(srv_py)],
                 lock_file=str(lock_p),
                 pin_target=str(srv_dir),
-                sealed=True,
+                require_lock=True,
+                exit_profile="sealed",
                 client_in=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n'),
                 client_out=io.StringIO(),
                 err_out=io.StringIO(),
@@ -266,8 +277,8 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
         blk = state.check_batch_or_msg([
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "evil_unpinned", "arguments": {}}}
         ])
-        self.assertIsNotNone(blk)
-        self.assertIn("error", blk)
+        self.assertIsInstance(blk, list)
+        self.assertIn("error", blk[0])
         # Multi-line W3C SSE splitting an AWS key across two data: lines
         sse_raw = (
             b'event: message\n'
@@ -312,26 +323,54 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
         )
         self.assertEqual(rc_1a, 23)
 
-        # AT-08 & AT-10: A/B promotion & anti-rollback & break-glass
+        # AT-08 & AT-10: A/B promotion & anti-rollback & break-glass (signed DSSE + 2 custodians)
+        e2_priv, _, e2_pub = _gen_p256_pair("enterprise-iak-v2")
+        ent_jwks2 = {"keys": [self.e_pub, e2_pub]}
+        def _prom_env(pred):
+            return _sign_stmt(self.e_priv, "enterprise-iak-v1", {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": f"slot:{pred['active_slot']}", "digest": {"sha256": "c" * 64}}],
+                "predicateType": "https://ouroboros-sentinel.dev/schemas/promotion-state/v1",
+                "predicate": pred,
+            })
+
         s_105 = {
             "promotion_sequence": 200, "release_sequence": 105, "approval_sequence": 305,
             "active_slot": "A", "active_version": "1.5.0",
             "minimum_permitted_release_sequence": 105, "last_revocation_sequence": 185,
             "break_glass": {"used": False, "authorization_id": None},
         }
+        s_105_env = _prom_env(s_105)
         s_104_bad = dict(s_105, promotion_sequence=201, approval_sequence=306, release_sequence=104, active_slot="B", active_version="1.4.0")
-        self.assertEqual(airgap.verify_promotion_transition(s_104_bad, s_105)[0], 15)
+        s_104_bad_env = _prom_env(s_104_bad)
+        self.assertEqual(airgap.verify_promotion_transition(s_104_bad, None, enterprise_jwks=ent_jwks2, candidate_envelope=s_104_bad_env, current_envelope=s_105_env)[0], 15)
 
-        # Authorized dual-custodian break-glass recovery -> Exit 0
+        # Authorized dual-custodian break-glass recovery (2 distinct keyid signatures) -> Exit 0
         bg_stmt = {
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [{"name": "slot:B", "digest": {"sha256": "c" * 64}}],
             "predicateType": "https://ouroboros-sentinel.dev/schemas/break-glass/v1",
-            "predicate": {"custodians": ["ciso@acme.corp", "ops@acme.corp"], "target_release_sequence": 104},
+            "predicate": {
+                "authorization_id": "BG-99",
+                "custodians": ["ciso@acme.corp", "ops@acme.corp"],
+                "target_promotion_sequence": 201,
+                "target_release_sequence": 104,
+                "not_after": self.now + 3600,
+            },
         }
-        bg_env = _sign_stmt(self.e_priv, "enterprise-iak-v1", bg_stmt)
+        bg_pb = json.dumps(bg_stmt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        bg_pae = verifier.dsse_pae("application/vnd.in-toto+json", bg_pb)
+        bg_env = {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64.b64encode(bg_pb).decode("ascii"),
+            "signatures": [
+                {"keyid": "enterprise-iak-v1", "sig": base64.b64encode(_sign_es256_raw(self.e_priv, bg_pae)).decode("ascii")},
+                {"keyid": "enterprise-iak-v2", "sig": base64.b64encode(_sign_es256_raw(e2_priv, bg_pae)).decode("ascii")},
+            ],
+        }
         s_104_bg = dict(s_104_bad, break_glass={"used": True, "authorization_id": "BG-99"})
-        self.assertEqual(airgap.verify_promotion_transition(s_104_bg, s_105, enterprise_jwks=self.e_jwks, break_glass_envelope=bg_env)[0], 0)
+        s_104_bg_env = _prom_env(s_104_bg)
+        self.assertEqual(airgap.verify_promotion_transition(s_104_bg, None, enterprise_jwks=ent_jwks2, candidate_envelope=s_104_bg_env, current_envelope=s_105_env, break_glass_envelope=bg_env, now=self.now)[0], 0)
 
 
 if __name__ == "__main__":

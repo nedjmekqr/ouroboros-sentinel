@@ -5,15 +5,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app/src \
     OUROBOROS_EDGE_URL=https://ouroboros-sentinel.dev
 
-RUN groupadd --gid 10001 ouroboros \
-    && useradd --uid 10001 --gid ouroboros --shell /usr/sbin/nologin --create-home ouroboros \
-    && mkdir -p /app \
-    && chown -R ouroboros:ouroboros /app
+LABEL org.opencontainers.image.title="ouroboros-sentinel" \
+      org.opencontainers.image.version="3.12.1" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN groupadd --gid 10040 ouroboros \
+    && useradd --uid 10040 --gid ouroboros --shell /usr/sbin/nologin --create-home ouroboros \
+    && mkdir -p /app /var/lib/ouroboros/state /run/mcp \
+    && chown -R ouroboros:ouroboros /app /var/lib/ouroboros /run/mcp
 
 WORKDIR /app
 COPY --chown=ouroboros:ouroboros pyproject.toml README.md LICENSE ./
 COPY --chown=ouroboros:ouroboros src ./src
 
-USER ouroboros
+RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 
-ENTRYPOINT ["python", "-m", "ouroboros_sentinel.mcp_server"]
+USER 10040:10040
+
+ENTRYPOINT ["ouroboros-sentinel"]

@@ -1,22 +1,27 @@
 [Unit]
 Description=Isolated Node.js MCP Backend (%i) - V8 JIT Disabled for W^X
-After=ouroboros-proxy.service
+Before=ouroboros-proxy.service
 
 [Service]
 Type=simple
 User=mcp-%i
 Group=mcp-%i
+RuntimeDirectory=ouroboros-backend
+RuntimeDirectoryMode=0750
 Environment=NODE_OPTIONS=--jitless
 Environment=NPM_CONFIG_UPDATE_NOTIFIER=false
-ExecStart=/usr/bin/node /srv/mcp/%i/dist/index.js
+ExecStart=/usr/bin/node /srv/mcp/%i/dist/index.js --unix /run/ouroboros-backend/mcp.sock
 NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 MemoryDenyWriteExecute=yes
 ReadOnlyPaths=/srv/mcp/%i
-RestrictAddressFamilies=AF_UNIX AF_INET
+ReadWritePaths=/run/ouroboros-backend
+RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
