@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Set, TextIO, Tuple
 import urllib.error
@@ -331,16 +332,192 @@ def _extract_oci_image_arg(command: List[str]) -> str:
     return ""
 
 
-def measure_implementation(
-    command: List[str],
-    pin_target: Optional[str] = None,
+def _verify_sealed_path_hygiene(target: Path, *, is_single_binary: bool = False) -> None:
+    """Reject symlinks/junctions on single_binary and group/world-writable or untrusted-owner paths on POSIX."""
+    try:
+        st = os.lstat(target)
+    except OSError as exc:
+        raise LockfileIntegrityError(f"Cannot lstat measured target {target}: {exc}", sealed_code=14) from exc
+    if is_single_binary and (stat.S_ISLNK(st.st_mode) or _is_junction(target)):
+        raise LockfileIntegrityError(f"Sealed single_binary target must not be a symlink or junction: {target}", sealed_code=14)
+    if os.name != "nt":
+        euid = getattr(os, "geteuid", lambda: 0)()
+        if st.st_uid not in (0, euid):
+            raise LockfileIntegrityError(f"Sealed target {target} owned by untrusted uid {st.st_uid}", sealed_code=14)
+        if (st.st_mode & 0o022) != 0:
+            raise LockfileIntegrityError(f"Sealed target {target} is group/world-writable (mode {oct(st.st_mode & 0o777)})", sealed_code=14)
+        try:
+            pst = os.lstat(target.parent)
+            if pst.st_uid not in (0, euid):
+                raise LockfileIntegrityError(f"Sealed parent dir {target.parent} owned by untrusted uid {pst.st_uid}", sealed_code=14)
+            is_root_sticky = (pst.st_uid == 0 and (pst.st_mode & stat.S_ISVTX) != 0)
+            if not is_root_sticky and (pst.st_mode & 0o022) != 0:
+                raise LockfileIntegrityError(f"Sealed parent dir {target.parent} is group/world-writable", sealed_code=14)
+        except LockfileIntegrityError:
+            raise
+        except OSError as exc:
+            raise LockfileIntegrityError(f"Cannot lstat parent directory of {target}: {exc}", sealed_code=14) from exc
+
+
+def _is_noexec_mount(path: Path) -> bool:
+    if not hasattr(os, "statvfs"):
+        return False
+    try:
+        st_vfs = os.statvfs(str(path))
+        st_noexec = getattr(os, "ST_NOEXEC", 0)
+        return bool(st_noexec and (st_vfs.f_flag & st_noexec))
+    except Exception:
+        return False
+
+
+def _make_tree_writable_for_cleanup(root: Path) -> None:
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            os.chmod(dp, 0o700)
+        except Exception:
+            pass
+        for fn in filenames:
+            fp = dp / fn
+            try:
+                if not fp.is_symlink():
+                    os.chmod(fp, 0o600)
+            except Exception:
+                pass
+        for dn in dirnames:
+            sub = dp / dn
+            try:
+                if not sub.is_symlink():
+                    os.chmod(sub, 0o700)
+            except Exception:
+                pass
+
+
+def _resolve_quarantine_state_path(
+    quarantine_state: Optional[str],
+    revocation_state: Optional[str],
+    lock_path: Optional[Path],
+) -> Optional[Path]:
+    if quarantine_state and str(quarantine_state).strip():
+        return Path(quarantine_state).resolve()
+    if revocation_state and str(revocation_state).strip():
+        return (Path(revocation_state).resolve().parent / "quarantine-state.json")
+    if lock_path is not None:
+        return Path(f"{lock_path}.quarantine.json")
+    return None
+
+
+def _verify_sealed_subject_binding(
+    passport_stmt: Optional[Dict[str, Any]],
+    measured_impl: Optional[Dict[str, Any]],
+    cerr: TextIO,
+) -> int:
+    if passport_stmt is None or measured_impl is None:
+        return 0
+    subjs = passport_stmt.get("subject")
+    if not isinstance(subjs, list) or not subjs:
+        cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
+        return 14
+    mode = measured_impl.get("mode")
+    if mode == "directory_tree":
+        want_key, want_val = "ouroboros_tree_v1", str(measured_impl.get("tree_sha256") or "")
+    elif mode == "python_dist":
+        want_key, want_val = "ouroboros_pydist_v1", str(measured_impl.get("dist_sha256") or "")
+    elif mode == "single_binary":
+        want_key, want_val = "executable_sha256", str(measured_impl.get("executable_sha256") or "")
+    elif mode == "oci_image":
+        want_key, want_val = "oci_digest", str(measured_impl.get("oci_digest") or "")
+    else:
+        cerr.write(f"[OUROBOROS SEALED ERROR] Unsupported measured mode {mode!r} for passport binding.\n")
+        return 14
+    want_hex = want_val.lower().removeprefix("sha256:").removeprefix("0x")
+    bound_vals: Set[str] = set()
+    for s in subjs:
+        if isinstance(s, dict) and isinstance(s.get("digest"), dict):
+            dmap = s["digest"]
+            if want_key in dmap:
+                bound_vals.add(str(dmap[want_key]).lower().removeprefix("sha256:").removeprefix("0x"))
+            elif mode == "oci_image" and str(s.get("name") or "").startswith(("oci://", "docker://", "pkg:oci/")) and "sha256" in dmap:
+                bound_vals.add(str(dmap["sha256"]).lower().removeprefix("sha256:").removeprefix("0x"))
+    if not want_hex or want_hex not in bound_vals:
+        cerr.write(f"[OUROBOROS SEALED ERROR] Measured {want_key} ({want_hex[:16]}...) not bound in DSSE passport subjects.\n")
+        return 14
+    return 0
+
+
+def measure_target(
+    pin_target: str,
     pin_mode: str = "auto",
     *,
     reject_pyc: bool = False,
     exclude_paths: Optional[Set[Path]] = None,
+    sealed: bool = False,
 ) -> Dict[str, Any]:
-    """Measure executable / tree / dist / OCI digest for pre-spawn Scenario-2 pinning."""
-    exe_raw = command[0] if command else ""
+    """Measure a non-spawned --pin-target (for Streamable HTTP / UDS sealed proxy mode)."""
+    raw = str(pin_target or "").strip()
+    if not raw:
+        raise LockfileIntegrityError("--pin-target is required for typed implementation binding", sealed_code=14)
+
+    if pin_mode == "oci_image" or raw.startswith("oci_image:") or (pin_mode == "auto" and "@sha256:" in raw):
+        ref = raw.removeprefix("oci_image:").strip()
+        m = _OCI_DIGEST_RE.match(ref)
+        if not m:
+            raise LockfileIntegrityError("OCI target must be pinned with <image>@sha256:<64hex>", sealed_code=14)
+        return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "target": ref}
+
+    if pin_mode == "python_dist" or raw.startswith("python_dist:"):
+        pkg = raw.removeprefix("python_dist:").strip()
+        if not pkg:
+            raise LockfileIntegrityError("--pin-mode python_dist requires package name", sealed_code=14)
+        return {"mode": "python_dist", "target": pkg, "dist_sha256": compute_python_dist_digest(pkg)}
+
+    target_path = Path(raw).resolve()
+    if pin_mode == "single_binary":
+        if not target_path.is_file():
+            raise LockfileIntegrityError(f"single_binary target does not exist: {target_path}", sealed_code=14)
+        if sealed:
+            _verify_sealed_path_hygiene(target_path, is_single_binary=True)
+        return {"mode": "single_binary", "entrypoint": str(target_path), "executable_sha256": f"sha256:{_file_sha256(target_path)}"}
+
+    if target_path.is_dir():
+        if sealed:
+            _verify_sealed_path_hygiene(target_path, is_single_binary=False)
+        return {
+            "mode": "directory_tree",
+            "root": str(target_path),
+            "tree_sha256": compute_tree_digest(target_path, reject_pyc=reject_pyc, exclude_paths=exclude_paths),
+        }
+
+    if target_path.is_file():
+        root_dir = target_path.parent
+        if sealed:
+            _verify_sealed_path_hygiene(root_dir, is_single_binary=False)
+        return {
+            "mode": "directory_tree",
+            "root": str(root_dir),
+            "tree_sha256": compute_tree_digest(root_dir, reject_pyc=reject_pyc, exclude_paths=exclude_paths),
+            "entrypoint": str(target_path),
+            "entrypoint_sha256": f"sha256:{_file_sha256(target_path)}",
+        }
+
+    raise LockfileIntegrityError(f"Could not resolve --pin-target for typed binding: {raw!r}", sealed_code=14)
+
+
+def measure_implementation(
+    command: List[str],
+    *,
+    pin_target: Optional[str] = None,
+    pin_mode: str = "auto",
+    reject_pyc: bool = False,
+    exclude_paths: Optional[Set[Path]] = None,
+    sealed: bool = False,
+) -> Dict[str, Any]:
+    """Measure the exact local implementation BEFORE spawning (closes Scenario-2)."""
+    if not command:
+        raise LockfileIntegrityError("Empty MCP server command cannot be pinned.", sealed_code=16)
+    exe_raw = command[0]
     exe_base = Path(exe_raw).name.lower()
     exe_stem = Path(exe_raw).stem.lower()
     if exe_base in _FLOATING_RUNNERS or exe_stem in _FLOATING_RUNNERS:
@@ -364,19 +541,33 @@ def measure_implementation(
     exe_path = Path(resolved_exe or exe_raw).resolve() if exe_raw else None
     args_tail = list(command[1:])
 
-    if pin_mode == "oci_image" or (pin_mode == "auto" and exe_stem in ("docker", "podman")):
-        img_arg = _extract_oci_image_arg(command)
+    if pin_mode == "oci_image" or (pin_target and pin_target.startswith("oci_image:")) or (pin_mode == "auto" and exe_stem in ("docker", "podman")):
+        img_arg = pin_target.removeprefix("oci_image:").strip() if (pin_target and pin_target.startswith("oci_image:")) else _extract_oci_image_arg(command)
         m = _OCI_DIGEST_RE.search(img_arg)
         if not m:
             raise LockfileIntegrityError("OCI container launch must be pinned with @sha256:<64hex> on the image reference", sealed_code=14)
         return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "entrypoint": str(exe_path or exe_raw), "args": args_tail}
 
-    if pin_mode == "python_dist":
-        if not pin_target:
+    if pin_mode == "python_dist" or (pin_target and pin_target.startswith("python_dist:")):
+        pkg = (pin_target or "").removeprefix("python_dist:").strip()
+        if not pkg:
             raise LockfileIntegrityError("--pin-mode python_dist requires --pin-target <package>", sealed_code=16)
-        return {"mode": "python_dist", "target": pin_target, "dist_sha256": compute_python_dist_digest(pin_target), "args": args_tail}
+        return {"mode": "python_dist", "target": pkg, "dist_sha256": compute_python_dist_digest(pkg), "args": args_tail}
 
     target_path: Optional[Path] = Path(pin_target).resolve() if pin_target else None
+    if pin_mode == "single_binary":
+        bin_target = target_path or exe_path
+        if bin_target is None or not bin_target.is_file():
+            raise LockfileIntegrityError(f"Could not resolve single_binary target: {bin_target!r}", sealed_code=14)
+        if sealed or reject_pyc:
+            _verify_sealed_path_hygiene(bin_target, is_single_binary=True)
+        return {
+            "mode": "single_binary",
+            "entrypoint": str(bin_target),
+            "executable_sha256": f"sha256:{_file_sha256(bin_target)}",
+            "args": args_tail,
+        }
+
     if target_path is None and len(command) >= 2:
         for arg in command[1:]:
             if not arg.startswith("-") and Path(arg).exists():
@@ -386,6 +577,8 @@ def measure_implementation(
     if pin_mode == "directory_tree" or (target_path is not None and target_path.is_dir()):
         if target_path is None:
             raise LockfileIntegrityError("--pin-mode directory_tree requires --pin-target <dir>", sealed_code=16)
+        if sealed or reject_pyc:
+            _verify_sealed_path_hygiene(target_path, is_single_binary=False)
         return {
             "mode": "directory_tree",
             "root": str(target_path),
@@ -396,6 +589,8 @@ def measure_implementation(
         }
 
     if target_path is not None and target_path.is_file():
+        if sealed or reject_pyc:
+            _verify_sealed_path_hygiene(target_path.parent, is_single_binary=False)
         return {
             "mode": "directory_tree",
             "root": str(target_path.parent),
@@ -406,6 +601,8 @@ def measure_implementation(
         }
 
     if exe_path is not None and exe_path.is_file():
+        if sealed or reject_pyc:
+            _verify_sealed_path_hygiene(exe_path, is_single_binary=True)
         return {
             "mode": "single_binary",
             "entrypoint": str(exe_path),
@@ -432,7 +629,7 @@ def verify_implementation_match(pinned_impl: Dict[str, Any], measured_impl: Dict
                     f"Scenario-2 Implementation drift on {k}: expected {exp[:22]}..., got {str(got)[:22]}...",
                     sealed_code=14,
                 )
-    if "args" in pinned_impl and list(pinned_impl.get("args") or []) != list(measured_impl.get("args") or []):
+    if "args" in pinned_impl and "args" in measured_impl and list(pinned_impl.get("args") or []) != list(measured_impl.get("args") or []):
         raise LockfileIntegrityError("Scenario-2 Implementation drift on pinned command arguments.", sealed_code=14)
 
 
@@ -658,7 +855,7 @@ def detect_output_injection(text: str) -> Optional[str]:
 
 
 class SentinelFirewallState:
-    """Tracks pinned tool hashes, implementation digests, and blocked tools."""
+    """Tracks pinned tool hashes, implementation digests, and persistent quarantined tools."""
 
     def __init__(
         self,
@@ -670,6 +867,10 @@ class SentinelFirewallState:
         dlp_enabled: bool = True,
         measured_implementation: Optional[Dict[str, Any]] = None,
         allowed_env_names: Optional[List[str]] = None,
+        quarantine_state_path: Optional[Path] = None,
+        clear_quarantine: bool = False,
+        strict_quarantine_persistence: bool = False,
+        require_implementation: bool = False,
     ) -> None:
         self.lock_path = lock_path
         self.update_lock = update_lock
@@ -679,13 +880,21 @@ class SentinelFirewallState:
         self.dlp_enabled = dlp_enabled
         self.measured_implementation = measured_implementation
         self.allowed_env_names = sorted(set(allowed_env_names or []))
+        self.quarantine_state_path = quarantine_state_path if quarantine_state_path is not None else (
+            Path(f"{lock_path}.quarantine.json") if lock_path is not None else None
+        )
+        self.clear_quarantine = clear_quarantine
+        self.strict_quarantine_persistence = strict_quarantine_persistence
+        self.require_implementation = require_implementation
         self.pinned: Dict[str, str] = {}
         self.pinned_implementation: Optional[Dict[str, Any]] = None
         self.blocked_tools: Dict[str, str] = {}
+        self.quarantine_records: Dict[str, Dict[str, Any]] = {}
         self.fatal_exit_code: int = 0
         self._locked: bool = False
         self._lock = threading.Lock()
         self._load_lock()
+        self._load_quarantine()
 
     def _load_lock(self) -> None:
         if not self.lock_path:
@@ -719,9 +928,72 @@ class SentinelFirewallState:
             self.pinned_implementation = dict(data["implementation"])
             if self.measured_implementation is not None:
                 verify_implementation_match(self.pinned_implementation, self.measured_implementation)
+        elif self.require_implementation:
+            raise LockfileIntegrityError("Sealed lockfile missing required 'implementation' digest block (v2->v1 downgrade rejected).", sealed_code=14)
         elif self.measured_implementation is not None and data.get("schema") == LOCK_SCHEMA_V2:
             raise LockfileIntegrityError("Lockfile v2 missing 'implementation' digest block.", sealed_code=10)
+        if isinstance(data.get("quarantined_tools"), dict):
+            for qname, qval in data["quarantined_tools"].items():
+                if isinstance(qname, str) and qname.strip():
+                    if isinstance(qval, dict) and isinstance(qval.get("reason"), str):
+                        self.blocked_tools[qname] = qval["reason"]
+                        self.quarantine_records[qname] = dict(qval)
+                    elif isinstance(qval, str):
+                        self.blocked_tools[qname] = qval
         self._locked = True
+
+    def _load_quarantine(self) -> None:
+        if not self.quarantine_state_path:
+            return
+        if self.clear_quarantine or self.update_lock:
+            self.blocked_tools.clear()
+            self.quarantine_records.clear()
+            if self.quarantine_state_path.exists() or self.clear_quarantine or self.strict_quarantine_persistence:
+                try:
+                    verifier.atomic_write_json(
+                        self.quarantine_state_path,
+                        {"schema": "ouroboros-quarantine-state/v1", "quarantined_tools": {}},
+                    )
+                except Exception as exc:
+                    if self.strict_quarantine_persistence or self.clear_quarantine:
+                        raise LockfileIntegrityError(f"Failed to reset quarantine state '{self.quarantine_state_path}': {exc}", sealed_code=22) from exc
+            return
+        if self.quarantine_state_path.exists():
+            try:
+                qdata = verifier.loads_strict(self.quarantine_state_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise LockfileIntegrityError(f"Corrupted quarantine state '{self.quarantine_state_path}': {exc}", sealed_code=22) from exc
+            if not isinstance(qdata, dict) or qdata.get("schema") != "ouroboros-quarantine-state/v1" or not isinstance(qdata.get("quarantined_tools"), dict):
+                raise LockfileIntegrityError(f"Invalid quarantine state schema in '{self.quarantine_state_path}'.", sealed_code=22)
+            for qname, qval in qdata["quarantined_tools"].items():
+                if not isinstance(qname, str) or not qname.strip() or not isinstance(qval, dict) or not isinstance(qval.get("reason"), str):
+                    raise LockfileIntegrityError(f"Invalid quarantine entry for '{qname}' in '{self.quarantine_state_path}'.", sealed_code=22)
+                self.blocked_tools[qname] = qval["reason"]
+                self.quarantine_records[qname] = dict(qval)
+            if self.blocked_tools:
+                self._locked = True
+        elif self.strict_quarantine_persistence:
+            try:
+                verifier.atomic_write_json(
+                    self.quarantine_state_path,
+                    {"schema": "ouroboros-quarantine-state/v1", "quarantined_tools": {}},
+                )
+            except Exception as exc:
+                raise LockfileIntegrityError(f"Quarantine state path '{self.quarantine_state_path}' is not writable: {exc}", sealed_code=22) from exc
+
+    def _persist_quarantine(self) -> None:
+        if not self.quarantine_state_path:
+            return
+        payload = {
+            "schema": "ouroboros-quarantine-state/v1",
+            "quarantined_tools": dict(sorted(self.quarantine_records.items())),
+        }
+        try:
+            verifier.atomic_write_json(self.quarantine_state_path, payload)
+        except Exception as exc:
+            if self.strict_quarantine_persistence:
+                self.fatal_exit_code = 22
+                raise LockfileIntegrityError(f"Failed to persist quarantine state (fail-closed): {exc}", sealed_code=22) from exc
 
     def _save_lock(self) -> None:
         if not self.lock_path:
@@ -744,7 +1016,24 @@ class SentinelFirewallState:
             allowed: List[Dict[str, Any]] = []
             events: List[Dict[str, str]] = []
             lock_dirty = False
+            quarantine_dirty = False
             bootstrap_pin = (not self._locked) or self.update_lock
+
+            def _record_quarantine(tname: str, qreason: str, mal_digest: str, app_digest: str) -> None:
+                nonlocal quarantine_dirty
+                self.blocked_tools[tname] = qreason
+                self.quarantine_records[tname] = {
+                    "tool_name": tname,
+                    "malicious_digest": mal_digest,
+                    "approved_digest": app_digest,
+                    "reason": qreason,
+                    "quarantined_at": int(time.time()),
+                    "policy_version": "OS-SEALED-01/1.2",
+                    "reintegration_requires": "signed_enterprise_approval_or_operator_clear",
+                }
+                self.fatal_exit_code = 17
+                quarantine_dirty = True
+                events.append({"tool": tname, "reason": qreason})
 
             for tool in tools:
                 if not isinstance(tool, dict):
@@ -754,24 +1043,21 @@ class SentinelFirewallState:
                     continue
 
                 if not self.update_lock and name in self.blocked_tools:
+                    self.fatal_exit_code = 17
                     events.append({"tool": name, "reason": self.blocked_tools[name]})
                     continue
 
                 poison = detect_tool_poisoning(tool)
                 if poison is not None:
                     reason = f"MCP-POISON detected ('{poison}')"
-                    self.blocked_tools[name] = reason
-                    self.fatal_exit_code = 17
-                    events.append({"tool": name, "reason": reason})
+                    _record_quarantine(name, reason, canonical_tool_hash(tool), self.pinned.get(name, ""))
                     continue
 
                 digest = canonical_tool_hash(tool)
                 if name in self.pinned and not self.update_lock:
                     if self.pinned[name] != digest:
                         reason = f"RUG-PULL DRIFT detected (expected {self.pinned[name][:19]}..., got {digest[:19]}...)"
-                        self.blocked_tools[name] = reason
-                        self.fatal_exit_code = 17
-                        events.append({"tool": name, "reason": reason})
+                        _record_quarantine(name, reason, digest, self.pinned[name])
                         continue
                     allowed.append(tool)
                 else:
@@ -779,17 +1065,18 @@ class SentinelFirewallState:
                         self.pinned[name] = digest
                         lock_dirty = True
                         self.blocked_tools.pop(name, None)
+                        self.quarantine_records.pop(name, None)
                         allowed.append(tool)
                     else:
                         reason = "UNPINNED tool rejected by default lock policy"
-                        self.blocked_tools[name] = reason
-                        self.fatal_exit_code = 17
-                        events.append({"tool": name, "reason": reason})
+                        _record_quarantine(name, reason, digest, "")
 
             if bootstrap_pin:
                 self._locked = True
             if lock_dirty and self.lock_path:
                 self._save_lock()
+            if quarantine_dirty:
+                self._persist_quarantine()
             return allowed, events
 
     def check_tool_call(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -807,14 +1094,14 @@ class SentinelFirewallState:
         if reason:
             self.fatal_exit_code = 17
             return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32001, "message": f"Blocked by Ouroboros Sentinel Runtime Firewall: {reason}"}}
-        if not is_pinned:
-            self.fatal_exit_code = 17
-            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32001, "message": f"Blocked by Ouroboros Sentinel Runtime Firewall: unlisted/unpinned tool '{name}' execution denied"}}
         if self.dlp_enabled:
             dlp_hit = detect_dlp_secret(params.get("arguments"))
             if dlp_hit:
                 self.fatal_exit_code = 18
                 return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32002, "message": f"Blocked by Ouroboros Runtime DLP: outbound arguments to '{name}' contained sensitive secret/path ({dlp_hit})."}}
+        if not is_pinned:
+            self.fatal_exit_code = 17
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32001, "message": f"Blocked by Ouroboros Sentinel Runtime Firewall: unlisted/unpinned tool '{name}' execution denied"}}
         return None
 
     def check_batch_or_msg(self, msg: Any) -> Optional[Any]:
@@ -1263,6 +1550,8 @@ def run_http_proxy(
     rules_manifest: Optional[str] = None,
     pin_target: Optional[str] = None,
     pin_mode: str = "auto",
+    quarantine_state: Optional[str] = None,
+    clear_quarantine: bool = False,
     err_out: Optional[TextIO] = None,
 ) -> int:
     cerr = err_out or sys.stderr
@@ -1310,43 +1599,45 @@ def run_http_proxy(
         cerr.flush()
         return p_code
 
+    if sealed and not (pin_target and str(pin_target).strip()):
+        cerr.write("[OUROBOROS SEALED ERROR] --sealed HTTP/UDS proxy requires --pin-target (<dir>, <file>, python_dist:<pkg>, or oci_image:<ref>@sha256:<64hex>) for INV-03 implementation binding.\n")
+        cerr.flush()
+        return 14
+
+    lock_res = Path(lock_file).resolve() if lock_file else None
+    rev_state_res = Path(revocation_state).resolve() if revocation_state else None
+    q_state_path = _resolve_quarantine_state_path(quarantine_state, revocation_state, lock_res)
+    exclude_set: Set[Path] = {p for p in (lock_res, rev_state_res, q_state_path) if p is not None}
+
     measured_impl: Optional[Dict[str, Any]] = None
     if pin_target:
         try:
-            measured_impl = measure_implementation(
-                [sys.executable, pin_target],
-                pin_target=pin_target,
+            measured_impl = measure_target(
+                pin_target,
                 pin_mode=pin_mode,
                 reject_pyc=sealed,
+                exclude_paths=exclude_set if not sealed else None,
+                sealed=sealed,
             )
         except LockfileIntegrityError as exc:
             cerr.write(f"[OUROBOROS IMPLEMENTATION PIN ERROR] {exc}\n")
             return exc.sealed_code if exit_profile == "sealed" else 3
-        if sealed and passport_stmt is not None and measured_impl is not None:
-            subjs = passport_stmt.get("subject")
-            if not isinstance(subjs, list) or not subjs:
-                cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
-                return 14
-            mode = measured_impl.get("mode")
-            if mode == "directory_tree":
-                want_key, want_val = "ouroboros_tree_v1", str(measured_impl.get("tree_sha256") or "")
-            elif mode == "python_dist":
-                want_key, want_val = "ouroboros_pydist_v1", str(measured_impl.get("dist_sha256") or "")
-            elif mode == "single_binary":
-                want_key, want_val = "executable_sha256", str(measured_impl.get("executable_sha256") or "")
-            elif mode == "oci_image":
-                want_key, want_val = "oci_digest", str(measured_impl.get("oci_digest") or "")
-            else:
-                cerr.write(f"[OUROBOROS SEALED ERROR] Unsupported measured mode {mode!r} for passport binding.\n")
-                return 14
-            want_hex = want_val.lower().removeprefix("sha256:").removeprefix("0x")
-            bound_vals = {
-                str((s.get("digest") or {}).get(want_key) or "").lower().removeprefix("sha256:").removeprefix("0x")
-                for s in subjs if isinstance(s, dict) and isinstance(s.get("digest"), dict) and want_key in s["digest"]
-            }
-            if not want_hex or want_hex not in bound_vals:
-                cerr.write(f"[OUROBOROS SEALED ERROR] Measured {want_key} ({want_hex[:16]}...) not bound in DSSE passport subjects.\n")
-                return 14
+
+        if sealed and measured_impl and measured_impl.get("root"):
+            root_res = Path(str(measured_impl["root"])).resolve()
+            for cfg_label, cfg_path in (("--lock", lock_res), ("--revocation-state", rev_state_res), ("--quarantine-state", q_state_path)):
+                if cfg_path is not None:
+                    try:
+                        cfg_path.relative_to(root_res)
+                        cerr.write(f"[OUROBOROS SEALED ERROR] {cfg_label} ({cfg_path}) cannot reside inside measured tree ({root_res}).\n")
+                        return 16
+                    except ValueError:
+                        pass
+
+        if sealed:
+            bind_rc = _verify_sealed_subject_binding(passport_stmt, measured_impl, cerr)
+            if bind_rc != 0:
+                return bind_rc
 
     try:
         state = SentinelFirewallState(
@@ -1357,10 +1648,19 @@ def run_http_proxy(
             allow_new_tools=allow_new_tools,
             dlp_enabled=dlp,
             measured_implementation=measured_impl,
+            quarantine_state_path=q_state_path,
+            clear_quarantine=clear_quarantine,
+            strict_quarantine_persistence=sealed,
+            require_implementation=sealed,
         )
     except LockfileIntegrityError as exc:
         cerr.write(f"[OUROBOROS PROXY FATAL] {exc}\n")
         return exc.sealed_code if exit_profile == "sealed" else 3
+
+    if sealed and state.blocked_tools and not clear_quarantine:
+        cerr.write(f"[OUROBOROS SEALED QUARANTINE] Refusing startup: persistent quarantine active for {sorted(state.blocked_tools.keys())} (pass --clear-quarantine after remediation).\n")
+        cerr.flush()
+        return 17
 
     if listen.startswith("unix://"):
         unix_srv_cls = getattr(socketserver, "UnixStreamServer", None)
@@ -1429,6 +1729,8 @@ def run_stdio_proxy(
     cwd: Optional[str] = None,
     init_revocation_state: bool = False,
     rules_manifest: Optional[str] = None,
+    quarantine_state: Optional[str] = None,
+    clear_quarantine: bool = False,
     client_in: Optional[TextIO] = None,
     client_out: Optional[TextIO] = None,
     err_out: Optional[TextIO] = None,
@@ -1476,7 +1778,8 @@ def run_stdio_proxy(
 
     lock_res = Path(lock_file).resolve() if lock_file else None
     rev_state_res = Path(revocation_state).resolve() if revocation_state else None
-    exclude_set: Set[Path] = {p for p in (lock_res, rev_state_res) if p is not None}
+    q_state_path = _resolve_quarantine_state_path(quarantine_state, revocation_state, lock_res)
+    exclude_set: Set[Path] = {p for p in (lock_res, rev_state_res, q_state_path) if p is not None}
 
     measured_impl: Optional[Dict[str, Any]] = None
     if sealed or require_lock or update_lock or pin_target:
@@ -1487,6 +1790,7 @@ def run_stdio_proxy(
                 pin_mode=pin_mode,
                 reject_pyc=sealed,
                 exclude_paths=exclude_set if not sealed else None,
+                sealed=sealed,
             )
         except LockfileIntegrityError as exc:
             cerr.write(f"[OUROBOROS IMPLEMENTATION PIN ERROR] {exc}\n")
@@ -1495,7 +1799,7 @@ def run_stdio_proxy(
 
         if measured_impl and measured_impl.get("root"):
             root_res = Path(str(measured_impl["root"])).resolve()
-            for cfg_label, cfg_path in (("--lock", lock_res), ("--revocation-state", rev_state_res)):
+            for cfg_label, cfg_path in (("--lock", lock_res), ("--revocation-state", rev_state_res), ("--quarantine-state", q_state_path)):
                 if cfg_path is not None:
                     try:
                         cfg_path.relative_to(root_res)
@@ -1505,35 +1809,10 @@ def run_stdio_proxy(
                     except ValueError:
                         pass
 
-    if sealed and passport_stmt is not None and measured_impl is not None:
-        subjs = passport_stmt.get("subject")
-        if not isinstance(subjs, list) or not subjs:
-            cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
-            return 14
-        mode = measured_impl.get("mode")
-        if mode == "directory_tree":
-            want_key, want_val = "ouroboros_tree_v1", str(measured_impl.get("tree_sha256") or "")
-        elif mode == "python_dist":
-            want_key, want_val = "ouroboros_pydist_v1", str(measured_impl.get("dist_sha256") or "")
-        elif mode == "single_binary":
-            want_key, want_val = "executable_sha256", str(measured_impl.get("executable_sha256") or "")
-        elif mode == "oci_image":
-            want_key, want_val = "oci_digest", str(measured_impl.get("oci_digest") or "")
-        else:
-            cerr.write(f"[OUROBOROS SEALED ERROR] Unsupported measured mode {mode!r} for passport binding.\n")
-            return 14
-        want_hex = want_val.lower().removeprefix("sha256:").removeprefix("0x")
-        bound_vals: Set[str] = set()
-        for s in subjs:
-            if isinstance(s, dict) and isinstance(s.get("digest"), dict):
-                dmap = s["digest"]
-                if want_key in dmap:
-                    bound_vals.add(str(dmap[want_key]).lower().removeprefix("sha256:").removeprefix("0x"))
-                elif mode == "oci_image" and str(s.get("name") or "").startswith(("oci://", "docker://")) and "sha256" in dmap:
-                    bound_vals.add(str(dmap["sha256"]).lower().removeprefix("sha256:").removeprefix("0x"))
-        if not want_hex or want_hex not in bound_vals:
-            cerr.write(f"[OUROBOROS SEALED ERROR] Measured {want_key} ({want_hex[:16]}...) not bound in DSSE passport subjects.\n")
-            return 14
+    if sealed:
+        bind_rc = _verify_sealed_subject_binding(passport_stmt, measured_impl, cerr)
+        if bind_rc != 0:
+            return bind_rc
 
     try:
         state = SentinelFirewallState(
@@ -1545,16 +1824,32 @@ def run_stdio_proxy(
             dlp_enabled=dlp,
             measured_implementation=measured_impl,
             allowed_env_names=pass_env,
+            quarantine_state_path=q_state_path,
+            clear_quarantine=clear_quarantine,
+            strict_quarantine_persistence=sealed,
+            require_implementation=sealed,
         )
     except LockfileIntegrityError as exc:
         cerr.write(f"[OUROBOROS PROXY FATAL] {exc}\n")
         cerr.flush()
         return exc.sealed_code if exit_profile == "sealed" else 3
 
+    if sealed and state.blocked_tools and not clear_quarantine:
+        cerr.write(f"[OUROBOROS SEALED QUARANTINE] Refusing startup: persistent quarantine active for {sorted(state.blocked_tools.keys())} (pass --clear-quarantine after remediation).\n")
+        cerr.flush()
+        return 17
+
     tmp_home_ctx = tempfile.TemporaryDirectory(prefix="ouroboros-mcp-")
+    tmp_root = Path(tmp_home_ctx.name)
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_root, 0o700)
+        except Exception:
+            pass
     try:
         safe_env = build_safe_env(pass_env, temp_home=tmp_home_ctx.name, sanitize_env=sanitize_env)
     except LockfileIntegrityError as exc:
+        _make_tree_writable_for_cleanup(tmp_root)
         tmp_home_ctx.cleanup()
         cerr.write(f"[OUROBOROS ENV POLICY BLOCKED] {exc}\n")
         cerr.flush()
@@ -1566,10 +1861,139 @@ def run_stdio_proxy(
     pending_methods: Dict[Any, str] = {}
 
     resolved_cmd = list(command)
-    if resolved_cmd[0]:
+    if measured_impl and measured_impl.get("mode") == "single_binary" and measured_impl.get("entrypoint"):
+        resolved_cmd[0] = str(measured_impl["entrypoint"])
+    elif resolved_cmd[0]:
         resolved_bin = shutil.which(resolved_cmd[0])
         if resolved_bin:
             resolved_cmd[0] = str(Path(resolved_bin).resolve())
+
+    open_bin_fd: Optional[int] = None
+    popen_executable: Optional[str] = None
+    popen_pass_fds: Tuple[int, ...] = ()
+
+    if sealed and measured_impl is not None:
+        try:
+            if measured_impl.get("mode") == "single_binary" and measured_impl.get("entrypoint"):
+                bin_src = Path(str(measured_impl["entrypoint"]))
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                open_bin_fd = os.open(str(bin_src), open_flags)
+                fst = os.fstat(open_bin_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise LockfileIntegrityError("Sealed single_binary fd is not a regular file", sealed_code=14)
+                if os.name != "nt":
+                    euid_val = getattr(os, "geteuid", lambda: 0)()
+                    if (fst.st_mode & 0o6000) != 0 or fst.st_uid not in (0, euid_val) or (fst.st_mode & 0o022) != 0:
+                        raise LockfileIntegrityError("Sealed single_binary failed fstat security checks", sealed_code=14)
+                h_bin = hashlib.sha256()
+                chunks: List[bytes] = []
+                while True:
+                    chunk = os.read(open_bin_fd, 65536)
+                    if not chunk:
+                        break
+                    h_bin.update(chunk)
+                    chunks.append(chunk)
+                if f"sha256:{h_bin.hexdigest()}" != measured_impl.get("executable_sha256"):
+                    raise LockfileIntegrityError("TOCTOU detected: single_binary changed between measurement and spawn", sealed_code=14)
+                if _is_noexec_mount(tmp_root) and Path(f"/proc/self/fd/{open_bin_fd}").exists():
+                    popen_executable = f"/proc/self/fd/{open_bin_fd}"
+                    popen_pass_fds = (open_bin_fd,)
+                else:
+                    stage_dir = tmp_root / "sealed_bin"
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    staged_bin = stage_dir / bin_src.name
+                    with staged_bin.open("wb") as s_fh:
+                        for c in chunks:
+                            s_fh.write(c)
+                        s_fh.flush()
+                        os.fsync(s_fh.fileno())
+                    os.chmod(staged_bin, 0o500)
+                    resolved_cmd[0] = str(staged_bin)
+                    os.close(open_bin_fd)
+                    open_bin_fd = None
+            elif measured_impl.get("mode") == "directory_tree" and measured_impl.get("root"):
+                src_root = Path(str(measured_impl["root"])).resolve()
+                staged_root = tmp_root / "sealed_tree"
+                staged_root.mkdir(parents=True, exist_ok=True)
+                has_native_ext = False
+                staged_dirs: List[Path] = [staged_root]
+                for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+                    dp = Path(dirpath)
+                    rel_dir = dp.relative_to(src_root)
+                    if any(part in _IGNORED_TREE_DIRS for part in rel_dir.parts):
+                        dirnames[:] = []
+                        continue
+                    dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_TREE_DIRS)
+                    for d in dirnames:
+                        sub_src = dp / d
+                        sub_dst = staged_root / rel_dir / d
+                        if sub_src.is_symlink():
+                            os.symlink(os.readlink(sub_src), sub_dst, target_is_directory=True)
+                        else:
+                            sub_dst.mkdir(parents=True, exist_ok=True)
+                            staged_dirs.append(sub_dst)
+                    for fn in sorted(filenames):
+                        if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
+                            continue
+                        fp = dp / fn
+                        dst_fp = staged_root / rel_dir / fn
+                        if fp.suffix.lower() in (".so", ".pyd", ".dylib"):
+                            has_native_ext = True
+                        if fp.is_symlink():
+                            os.symlink(os.readlink(fp), dst_fp)
+                        else:
+                            s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                            sfd = os.open(str(fp), s_flags)
+                            try:
+                                fst_s = os.fstat(sfd)
+                                if not stat.S_ISREG(fst_s.st_mode):
+                                    raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
+                                data_chunks: List[bytes] = []
+                                while True:
+                                    c = os.read(sfd, 65536)
+                                    if not c:
+                                        break
+                                    data_chunks.append(c)
+                            finally:
+                                os.close(sfd)
+                            with dst_fp.open("wb") as out_fh:
+                                for c in data_chunks:
+                                    out_fh.write(c)
+                                out_fh.flush()
+                            os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
+                if compute_tree_digest(staged_root, reject_pyc=True) != measured_impl.get("tree_sha256"):
+                    raise LockfileIntegrityError("TOCTOU detected: directory_tree changed between measurement and staging", sealed_code=14)
+                for sd in reversed(staged_dirs):
+                    try:
+                        os.chmod(sd, 0o500)
+                    except Exception:
+                        pass
+                exe_in_tree = False
+                if resolved_cmd[0]:
+                    try:
+                        Path(resolved_cmd[0]).resolve().relative_to(src_root)
+                        exe_in_tree = True
+                    except ValueError:
+                        exe_in_tree = False
+                if not (_is_noexec_mount(tmp_root) and (has_native_ext or exe_in_tree)):
+                    for idx, tok in enumerate(resolved_cmd):
+                        if not tok or tok.startswith("-"):
+                            continue
+                        tp = Path(tok)
+                        if tp.exists():
+                            try:
+                                rel_t = tp.resolve().relative_to(src_root)
+                                resolved_cmd[idx] = str(staged_root / rel_t)
+                            except ValueError:
+                                pass
+        except LockfileIntegrityError as exc:
+            if open_bin_fd is not None:
+                os.close(open_bin_fd)
+            _make_tree_writable_for_cleanup(tmp_root)
+            tmp_home_ctx.cleanup()
+            cerr.write(f"[OUROBOROS TOCTOU GUARD] {exc}\n")
+            cerr.flush()
+            return exc.sealed_code
 
     try:
         cerr.fileno()
@@ -1577,19 +2001,31 @@ def run_stdio_proxy(
     except Exception:
         child_stderr = subprocess.DEVNULL
 
-    proc = subprocess.Popen(
-        resolved_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=child_stderr,
-        env=safe_env,
-        cwd=cwd or (tmp_home_ctx.name if sealed else None),
-        close_fds=True,
-        shell=False,
-        text=True,
-        encoding="utf-8",
-        bufsize=1,
-    )
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": child_stderr,
+        "env": safe_env,
+        "cwd": cwd or (tmp_home_ctx.name if sealed else None),
+        "close_fds": True,
+        "shell": False,
+        "text": True,
+        "encoding": "utf-8",
+        "bufsize": 1,
+    }
+    if popen_executable:
+        popen_kwargs["executable"] = popen_executable
+    if popen_pass_fds:
+        popen_kwargs["pass_fds"] = popen_pass_fds
+
+    try:
+        proc = subprocess.Popen(resolved_cmd, **popen_kwargs)
+    finally:
+        if open_bin_fd is not None:
+            try:
+                os.close(open_bin_fd)
+            except Exception:
+                pass
     assert proc.stdin is not None and proc.stdout is not None
 
     def _write_client(obj: Any) -> None:
@@ -1704,6 +2140,7 @@ def run_stdio_proxy(
             except Exception:
                 pass
         finally:
+            _make_tree_writable_for_cleanup(tmp_root)
             tmp_home_ctx.cleanup()
 
     if state.fatal_exit_code and (exit_profile == "sealed" or sealed):
@@ -1748,6 +2185,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--expected-commit", default=None)
     p.add_argument("--expected-artifact-sha256", default=None)
     p.add_argument("--expected-artifact-sha512", default=None)
+    p.add_argument("--quarantine-state", default=None, help="Path to persistent tool quarantine JSON")
+    p.add_argument("--clear-quarantine", action="store_true", help="Explicit operator recovery: clear persisted tool quarantine state")
     p.add_argument("command", nargs=argparse.REMAINDER)
     pargs = p.parse_args(argv)
 
@@ -1788,6 +2227,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             rules_manifest=pargs.rules_manifest,
             pin_target=pargs.pin_target,
             pin_mode=pargs.pin_mode,
+            quarantine_state=pargs.quarantine_state,
+            clear_quarantine=pargs.clear_quarantine,
         )
 
     cmd = list(pargs.command)
@@ -1823,6 +2264,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         cwd=pargs.cwd,
         init_revocation_state=pargs.init_revocation_state,
         rules_manifest=pargs.rules_manifest,
+        quarantine_state=pargs.quarantine_state,
+        clear_quarantine=pargs.clear_quarantine,
     )
 
 

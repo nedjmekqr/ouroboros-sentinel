@@ -41,15 +41,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from . import __version__ as CLIENT_VERSION
 
@@ -129,14 +132,14 @@ def _b64u_decode(data: str) -> bytes:
 
 
 def _decode_jwk_coord(val: Any) -> int | None:
-    """Strictly decode a 32-byte base64url P-256 coordinate (no '=' padding or whitespace)."""
+    """Strictly decode a canonical 32-byte base64url P-256 coordinate (43 chars, zero trailing pad bits)."""
     if not isinstance(val, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", val):
         return None
     try:
         raw = base64.urlsafe_b64decode(val + "=")
     except Exception:
         return None
-    if len(raw) != 32:
+    if len(raw) != 32 or base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != val:
         return None
     return int.from_bytes(raw, "big")
 
@@ -198,8 +201,10 @@ def _verify_es256_stdlib(message: bytes, raw_sig_64: bytes, jwk: dict[str, Any])
     s = int.from_bytes(raw_sig_64[32:], "big")
     if not (1 <= r < _N and 1 <= s < _N):
         return False
-    qx = int.from_bytes(_b64u_decode(jwk["x"]), "big")
-    qy = int.from_bytes(_b64u_decode(jwk["y"]), "big")
+    qx = _decode_jwk_coord(jwk.get("x"))
+    qy = _decode_jwk_coord(jwk.get("y"))
+    if qx is None or qy is None:
+        return False
     if not (0 <= qx < _P and 0 <= qy < _P):
         return False
     if (qy * qy - (qx * qx * qx + _A * qx + _B)) % _P != 0:
@@ -221,8 +226,10 @@ def _verify_es256_cryptography(message: bytes, raw_sig_64: bytes, jwk: dict[str,
     s = int.from_bytes(raw_sig_64[32:], "big")
     if not (1 <= r < _N and 1 <= s < _N):
         return False
-    qx = int.from_bytes(_b64u_decode(jwk["x"]), "big")
-    qy = int.from_bytes(_b64u_decode(jwk["y"]), "big")
+    qx = _decode_jwk_coord(jwk.get("x"))
+    qy = _decode_jwk_coord(jwk.get("y"))
+    if qx is None or qy is None:
+        return False
     pub = _crypto_ec.EllipticCurvePublicNumbers(qx, qy, _crypto_ec.SECP256R1()).public_key()
     der = _crypto_utils.encode_dss_signature(r, s)
     try:
@@ -264,17 +271,51 @@ def dsse_pae(payload_type: str, payload_bytes: bytes) -> bytes:
     )
 
 
+def _is_key_error_msg(err: str) -> bool:
+    return any(
+        tok in err
+        for tok in ("UNKNOWN_KEY", "DUPLICATE_KID", "NON_CANONICAL_OR_INVALID_JWK", "KEY_ROLE_VIOLATION", "KEY_SEPARATION_VIOLATION")
+    )
+
+
+def _index_jwks_strict(jwks: Any, *, expected_role: str | None = None) -> tuple[dict[str, dict[str, Any]] | None, str, int]:
+    """Strictly index a JWKS object, rejecting duplicate kids, invalid/non-canonical P-256 keys, and role mismatches."""
+    if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+        return None, "SIGNATURE_INVALID: malformed JWKS keys array", 11
+    if not jwks["keys"]:
+        return None, "UNKNOWN_KEY: JWKS contains no keys", 12
+    keys_by_kid: dict[str, dict[str, Any]] = {}
+    for entry in jwks["keys"]:
+        if not isinstance(entry, dict):
+            return None, "SIGNATURE_INVALID: JWKS entry must be an object", 11
+        kid = entry.get("kid")
+        if not isinstance(kid, str) or not kid.strip():
+            return None, "UNKNOWN_KEY: JWKS entry missing non-empty string kid", 12
+        if kid in keys_by_kid:
+            return None, f"DUPLICATE_KID: duplicate kid {kid!r} in JWKS", 12
+        if not _valid_p256_jwk(entry):
+            return None, f"NON_CANONICAL_OR_INVALID_JWK: invalid or non-canonical P-256 JWK for kid {kid!r}", 12
+        role = entry.get("ouroboros_role")
+        if expected_role is not None and role is not None and str(role) != expected_role:
+            return None, f"KEY_ROLE_VIOLATION: key {kid!r} has role {role!r}, expected {expected_role!r}", 12
+        keys_by_kid[kid] = entry
+    return keys_by_kid, "OK", 0
+
+
 def verify_dsse_envelope(
     bundle: dict[str, Any],
     jwks: dict[str, Any],
     *,
     force_stdlib: bool = False,
     require_native_crypto: bool = False,
+    expected_role: str | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None, bytes | None, str | None, str | None, bytes | None]:
     """Verify DSSEv1 ES256 envelope; returns (ok, err, stmt, payload_bytes, payload_type, matched_kid, raw_sig)."""
     if not isinstance(bundle, dict) or not isinstance(jwks, dict):
         return False, "SIGNATURE_INVALID: malformed DSSE/JWKS object", None, None, None, None, None
-    keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
+    keys_by_kid, jwks_err, _ = _index_jwks_strict(jwks, expected_role=expected_role)
+    if keys_by_kid is None:
+        return False, jwks_err, None, None, None, None, None
     payload_type = bundle.get("payloadType")
     payload_b64 = bundle.get("payload")
     sigs = bundle.get("signatures") or []
@@ -294,7 +335,7 @@ def verify_dsse_envelope(
         if not isinstance(entry, dict):
             continue
         kid = entry.get("keyid")
-        jwk = keys_by_kid.get(kid)
+        jwk = keys_by_kid.get(kid) if isinstance(kid, str) else None
         if not jwk:
             continue
         unknown_only = False
@@ -354,8 +395,10 @@ def verify_revocations_manifest(
 
     kid = revocations.get("signing_kid")
     sig_b64u = revocations.get("signature_b64u")
-    keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
-    jwk = keys_by_kid.get(kid)
+    keys_by_kid, jwks_err, jwks_code = _index_jwks_strict(jwks)
+    if keys_by_kid is None:
+        return False, jwks_err, jwks_code
+    jwk = keys_by_kid.get(kid) if isinstance(kid, str) else None
     if not jwk:
         return False, "UNKNOWN_KEY: revocations.json unknown signing_kid", 12
     if not isinstance(sig_b64u, str) or not sig_b64u:
@@ -423,10 +466,11 @@ def verify_revocations_manifest(
     return True, "OK", 0
 
 
-def _jwks_key_coordinates(jwks: dict[str, Any]) -> tuple[set[str], set[tuple[int, int]], bool]:
+def _jwks_key_coordinates(jwks: dict[str, Any]) -> tuple[set[str], set[tuple[int, int]], bool, str]:
     kids: set[str] = set()
     coords: set[tuple[int, int]] = set()
     has_dup_kid = False
+    invalid_err = ""
     for k in jwks.get("keys", []) if isinstance(jwks, dict) else []:
         if isinstance(k, dict):
             kid = k.get("kid")
@@ -439,7 +483,18 @@ def _jwks_key_coordinates(jwks: dict[str, Any]) -> tuple[set[str], set[tuple[int
             qy = _decode_jwk_coord(k.get("y"))
             if qx is not None and qy is not None:
                 coords.add((qx, qy))
-    return kids, coords, has_dup_kid
+            else:
+                # Also extract loose 32-byte coordinates so padded/non-canonical overlap is still caught as Exit 12
+                try:
+                    rx = _b64u_decode(str(k.get("x") or "").strip())
+                    ry = _b64u_decode(str(k.get("y") or "").strip())
+                    if len(rx) == 32 and len(ry) == 32:
+                        coords.add((int.from_bytes(rx, "big"), int.from_bytes(ry, "big")))
+                except Exception:
+                    pass
+                if not invalid_err:
+                    invalid_err = f"NON_CANONICAL_OR_INVALID_JWK: invalid or non-canonical P-256 JWK for kid {kid!r}"
+    return kids, coords, has_dup_kid, invalid_err
 
 
 def _verify_enterprise_approval(
@@ -455,73 +510,88 @@ def _verify_enterprise_approval(
     min_approvers: int = 2,
     force_stdlib: bool = False,
     require_native_crypto: bool = False,
-) -> tuple[bool, str, int, str]:
-    """Verify enterprise DSSE co-signature and return (ok, msg, sealed_code, risk_class)."""
-    v_kids, v_coords, v_dup = _jwks_key_coordinates(vendor_jwks)
-    e_kids, e_coords, e_dup = _jwks_key_coordinates(enterprise_jwks)
+) -> tuple[bool, str, int, str, int | None]:
+    """Verify enterprise DSSE co-signature and return (ok, msg, sealed_code, risk_class, approved_checkpoint)."""
+    v_kids, v_coords, v_dup, v_inv = _jwks_key_coordinates(vendor_jwks)
+    e_kids, e_coords, e_dup, e_inv = _jwks_key_coordinates(enterprise_jwks)
     if v_dup or e_dup:
-        return False, "KEY_SEPARATION_VIOLATION: duplicate kid in JWKS", 12, ""
+        return False, "DUPLICATE_KID: duplicate kid in JWKS", 12, "", None
     if v_kids & e_kids or v_coords & e_coords:
-        return False, "KEY_SEPARATION_VIOLATION: enterprise key overlaps vendor key", 12, ""
+        return False, "KEY_SEPARATION_VIOLATION: enterprise key overlaps vendor key", 12, "", None
+    if v_inv or e_inv:
+        return False, v_inv or e_inv, 12, "", None
 
     ok, err, e_stmt, _, _, e_kid, _ = verify_dsse_envelope(
         enterprise_approval,
         enterprise_jwks,
         force_stdlib=force_stdlib,
         require_native_crypto=require_native_crypto,
+        expected_role="enterprise_approval",
     )
     if not ok or e_stmt is None:
-        return False, f"ENTERPRISE_APPROVAL_INVALID: {err}", 12 if "UNKNOWN_KEY" in err else 11, ""
+        return False, f"ENTERPRISE_APPROVAL_INVALID: {err}", 12 if _is_key_error_msg(err) else 11, "", None
 
     if revocations is not None and e_kid:
         for rk in revocations.get("revoked_kids") or []:
             if isinstance(rk, dict) and rk.get("kid") == e_kid:
-                return False, f"REVOKED: enterprise key '{e_kid}' is revoked", 13, ""
+                return False, f"REVOKED: enterprise key '{e_kid}' is revoked", 13, "", None
 
     if e_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/enterprise-approval/v1":
-        return False, "ENTERPRISE_APPROVAL_INVALID: unexpected predicateType", 10, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: unexpected predicateType", 10, "", None
 
     e_subjs = e_stmt.get("subject") or []
     e_pred = e_stmt.get("predicate") or {}
     v_pred = vendor_stmt.get("predicate") or {}
     if not isinstance(e_subjs, list) or not e_subjs or not isinstance(e_pred, dict):
-        return False, "ENTERPRISE_APPROVAL_INVALID: malformed subject or predicate", 10, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: malformed subject or predicate", 10, "", None
 
     exp_pae_sha = hashlib.sha256(vendor_pae).hexdigest()
     got_pae_sha = str(((e_subjs[0] or {}).get("digest") or {}).get("sha256") or "").strip().lower().removeprefix("0x")
     if got_pae_sha != exp_pae_sha:
-        return False, "ENTERPRISE_APPROVAL_INVALID: vendor PAE digest mismatch", 14, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: vendor PAE digest mismatch", 14, "", None
 
     exp_sig_sha = hashlib.sha256(vendor_sig).hexdigest()
     got_sig_sha = str(e_pred.get("vendor_signature_sha256") or "").strip().lower().removeprefix("0x")
     if got_sig_sha != exp_sig_sha:
-        return False, "ENTERPRISE_APPROVAL_INVALID: vendor signature digest mismatch", 14, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: vendor signature digest mismatch", 14, "", None
 
     if e_pred.get("repository") != v_pred.get("repository") or e_pred.get("vendor_nonce") != v_pred.get("nonce"):
-        return False, "ENTERPRISE_APPROVAL_INVALID: repository or nonce mismatch", 14, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: repository or nonce mismatch", 14, "", None
 
     nb = e_pred.get("not_before")
     na = e_pred.get("not_after")
     if isinstance(nb, bool) or isinstance(na, bool) or not isinstance(nb, (int, float)) or not isinstance(na, (int, float)):
-        return False, "ENTERPRISE_APPROVAL_INVALID: missing numeric not_before/not_after", 10, ""
+        return False, "ENTERPRISE_APPROVAL_INVALID: missing numeric not_before/not_after", 10, "", None
     if now_ts < float(nb) or now_ts > float(na):
-        return False, f"ENTERPRISE_APPROVAL_EXPIRED: window [{nb}, {na}] vs now={int(now_ts)}", 13, ""
+        return False, f"ENTERPRISE_APPROVAL_EXPIRED: window [{nb}, {na}] vs now={int(now_ts)}", 13, "", None
 
     approvers = e_pred.get("approvers")
     if not isinstance(approvers, list) or len({str(a).strip() for a in approvers if str(a).strip()}) < min_approvers:
-        return False, f"INSUFFICIENT_APPROVALS: at least {min_approvers} distinct approvers required", 23, ""
+        return False, f"INSUFFICIENT_APPROVALS: at least {min_approvers} distinct approvers required", 23, "", None
 
     min_rev_seq = e_pred.get("minimum_revocation_sequence")
-    if min_rev_seq is not None and revocations is not None:
+    if type(min_rev_seq) is not int or min_rev_seq < 0:
+        return False, "ENTERPRISE_APPROVAL_INVALID: minimum_revocation_sequence is mandatory (non-negative integer)", 23, "", None
+    if revocations is None:
+        if min_rev_seq > 0:
+            return False, f"REVOCATION_ROLLBACK: revocations.json required for minimum_revocation_sequence={min_rev_seq}", 15, "", None
+    else:
         rev_seq = revocations.get("sequence")
-        if not isinstance(rev_seq, int) or rev_seq < int(min_rev_seq):
-            return False, f"REVOCATION_ROLLBACK: revocation sequence {rev_seq} < required {min_rev_seq}", 15, ""
+        if type(rev_seq) is not int or rev_seq < min_rev_seq:
+            return False, f"REVOCATION_ROLLBACK: revocation sequence {rev_seq} < required {min_rev_seq}", 15, "", None
+
+    raw_ckpt = e_pred.get("approved_revocation_checkpoint")
+    approved_ckpt: int | None = None
+    if raw_ckpt is not None:
+        if type(raw_ckpt) is not int or raw_ckpt < 1:
+            return False, "ENTERPRISE_APPROVAL_INVALID: approved_revocation_checkpoint must be a positive integer", 10, "", None
+        approved_ckpt = raw_ckpt
 
     risk_class = str(e_pred.get("risk_class") or "medium").lower()
     if risk_class not in ("low", "medium", "high", "critical"):
-        return False, f"ENTERPRISE_APPROVAL_INVALID: unknown risk_class {risk_class!r}", 10, ""
+        return False, f"ENTERPRISE_APPROVAL_INVALID: unknown risk_class {risk_class!r}", 10, "", None
 
-    return True, "OK", 0, risk_class
+    return True, "OK", 0, risk_class, approved_ckpt
 
 
 def _read_boot_id() -> str:
@@ -534,6 +604,90 @@ def _read_boot_id() -> str:
     return f"platform:{sys.platform}"
 
 
+@contextlib.contextmanager
+def _exclusive_state_lock(state_path: Path) -> Iterator[None]:
+    """Acquire an exclusive OS-level lockfile around HWM state reads and atomic writes."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(f"{state_path}.lock")
+    acquired = False
+    for _ in range(40):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 30.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except Exception:
+                pass
+            time.sleep(0.05)
+    if not acquired:
+        raise RuntimeError(f"STATE_LOCK_CONTENTION: unable to acquire exclusive lock {lock_path}")
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _append_hwm_audit(state_path: Path, entry: dict[str, Any]) -> None:
+    audit_path = Path(f"{state_path}.audit.jsonl")
+    line = (json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(str(audit_path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_monotonic_witness(cmd: list[str], key_field: str) -> tuple[bool, int, str]:
+    try:
+        proc = subprocess.run([*cmd, "read"], capture_output=True, text=True, timeout=15, check=False)
+    except Exception as exc:
+        return False, 0, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+    if proc.returncode != 0:
+        return False, 0, f"STATE_MONOTONIC_CMD_FAILED: read exited {proc.returncode}: {proc.stderr.strip()}"
+    out = proc.stdout.strip()
+    if not out:
+        return True, 0, "OK"
+    try:
+        if out.lstrip().startswith("{"):
+            obj = loads_strict(out)
+            val = obj.get(key_field, 0)
+            if type(val) is not int or val < 0:
+                return False, 0, f"STATE_MONOTONIC_CMD_INVALID: {key_field} must be non-negative int"
+            return True, val, "OK"
+        return True, int(out), "OK"
+    except Exception as exc:
+        return False, 0, f"STATE_MONOTONIC_CMD_INVALID: {exc}"
+
+
+def _write_monotonic_witness(cmd: list[str], payload: dict[str, Any]) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [*cmd, "write"],
+            input=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception as exc:
+        return False, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+    if proc.returncode != 0:
+        return False, f"STATE_MONOTONIC_CMD_FAILED: write exited {proc.returncode}: {proc.stderr.strip()}"
+    return True, "OK"
+
+
 def _check_and_update_revocation_hwm(
     revocations: dict[str, Any],
     state_path: Path,
@@ -542,6 +696,11 @@ def _check_and_update_revocation_hwm(
     *,
     init_state: bool = False,
     require_existing_state: bool = False,
+    jwks: dict[str, Any] | None = None,
+    force_stdlib: bool = False,
+    require_native_crypto: bool = False,
+    approved_checkpoint_seq: int | None = None,
+    monotonic_state_cmd: list[str] | None = None,
 ) -> tuple[bool, str, int]:
     """Verify monotonic sequence & anti-clock-rollback against persistent HWM state."""
     seq = int(revocations["sequence"])
@@ -549,65 +708,127 @@ def _check_and_update_revocation_hwm(
     snap_digest = str(revocations["snapshot_digest"])
     prev_digest = revocations.get("previous_snapshot_digest")
 
-    hwm: dict[str, Any] = {}
-    if state_path.exists():
-        try:
-            hwm = loads_strict(state_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            return False, f"STATE_CORRUPT: unreadable revocation HWM ({exc})", 22
-    elif require_existing_state and not init_state:
-        return False, f"STATE_MISSING: revocation HWM state file missing ({state_path}); initialize explicitly with --init-revocation-state", 22
-
-    high_seq = int(hwm.get("highest_sequence") or 0)
-    high_digest = str(hwm.get("highest_snapshot_digest") or "")
-    high_gen = int(hwm.get("highest_generated_at") or 0)
-    prev_wall = float(hwm.get("max_observed_utc") or 0.0)
-    prev_mono = float(hwm.get("last_monotonic_sec") or 0.0)
-    prev_boot = str(hwm.get("boot_id") or "")
-    cum_mono = float(hwm.get("cumulative_monotonic_sec") or 0.0)
-    cur_boot = _read_boot_id()
-    cur_mono = time.monotonic()
-
-    if prev_boot == cur_boot and prev_mono > 0 and cur_mono > prev_mono:
-        elapsed_mono = cur_mono - prev_mono
-        if now_ts < (prev_wall + elapsed_mono - 5.0):
-            return False, (
-                f"CLOCK_FREEZE_OR_ROLLBACK: wall clock advanced {now_ts - prev_wall:.1f}s "
-                f"< monotonic elapsed {elapsed_mono:.1f}s"
-            ), 19
-
-    observed_floor = max(prev_wall, float(gen_at), float(statement_issued_at))
-    if now_ts < observed_floor - 60.0:
-        return False, f"CLOCK_ROLLBACK_DETECTED: now={int(now_ts)} < floor={int(observed_floor)}", 19
-
-    if seq < high_seq or gen_at < high_gen:
-        return False, f"REVOCATION_ROLLBACK: seq {seq} < HWM {high_seq}", 15
-    if seq == high_seq:
-        if snap_digest != high_digest:
-            return False, f"REVOCATION_EQUIVOCATION: seq {seq} digest mismatch", 15
-    elif seq == high_seq + 1 and high_digest:
-        if prev_digest != high_digest:
-            return False, f"REVOCATION_CHAIN_BROKEN: previous_snapshot_digest mismatch at seq {seq}", 15
-    elif seq > high_seq + 1 and high_seq > 0:
-        if not prev_digest:
-            return False, f"REVOCATION_CHAIN_BROKEN: missing previous_snapshot_digest on jump to seq {seq}", 15
-
-    delta_mono = (cur_mono - prev_mono) if (prev_boot == cur_boot and prev_mono > 0 and cur_mono >= prev_mono) else 0.0
-    new_hwm = {
-        "schema": "ouroboros.revocation_hwm.v1",
-        "boot_id": cur_boot,
-        "highest_sequence": seq,
-        "highest_snapshot_digest": snap_digest,
-        "highest_generated_at": gen_at,
-        "max_observed_utc": max(observed_floor, now_ts),
-        "last_monotonic_sec": cur_mono,
-        "cumulative_monotonic_sec": round(cum_mono + delta_mono, 3),
-    }
     try:
-        atomic_write_json(state_path, new_hwm)
-    except Exception as exc:
-        return False, f"STATE_PERSISTENCE_FAILED: {exc}", 22
-    return True, "OK", 0
+        with _exclusive_state_lock(state_path):
+            if init_state and state_path.exists():
+                return False, f"ANTI_ROLLBACK_VIOLATION: HWM state already exists ({state_path}); --init-revocation-state cannot overwrite existing state", 15
+
+            hwm: dict[str, Any] = {}
+            if state_path.exists():
+                try:
+                    hwm = loads_strict(state_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    return False, f"STATE_CORRUPT: unreadable revocation HWM ({exc})", 22
+            elif require_existing_state and not init_state:
+                return False, f"STATE_MISSING: revocation HWM state file missing ({state_path}); initialize explicitly with --init-revocation-state", 22
+
+            high_seq = int(hwm.get("highest_sequence") or 0)
+            high_digest = str(hwm.get("highest_snapshot_digest") or "")
+            high_gen = int(hwm.get("highest_generated_at") or 0)
+            prev_wall = float(hwm.get("max_observed_utc") or 0.0)
+            prev_mono = float(hwm.get("last_monotonic_sec") or 0.0)
+            prev_boot = str(hwm.get("boot_id") or "")
+            cum_mono = float(hwm.get("cumulative_monotonic_sec") or 0.0)
+            cur_boot = _read_boot_id()
+            cur_mono = time.monotonic()
+
+            if monotonic_state_cmd:
+                w_ok, w_seq, w_err = _read_monotonic_witness(monotonic_state_cmd, "revocation_sequence")
+                if not w_ok:
+                    return False, w_err, 22
+                if init_state and w_seq > 0:
+                    return False, f"HWM_STATE_RESTORE_DETECTED: monotonic witness already at seq {w_seq} on --init-revocation-state", 15
+                if w_seq > high_seq:
+                    return False, f"HWM_STATE_RESTORE_DETECTED: local HWM seq {high_seq} < monotonic witness {w_seq}", 15
+
+            if prev_boot == cur_boot and prev_mono > 0 and cur_mono > prev_mono:
+                elapsed_mono = cur_mono - prev_mono
+                if now_ts < (prev_wall + elapsed_mono - 5.0):
+                    return False, (
+                        f"CLOCK_FREEZE_OR_ROLLBACK: wall clock advanced {now_ts - prev_wall:.1f}s "
+                        f"< monotonic elapsed {elapsed_mono:.1f}s"
+                    ), 19
+
+            observed_floor = max(prev_wall, float(gen_at), float(statement_issued_at))
+            if now_ts < observed_floor - 60.0:
+                return False, f"CLOCK_ROLLBACK_DETECTED: now={int(now_ts)} < floor={int(observed_floor)}", 19
+
+            if seq < high_seq or gen_at < high_gen:
+                return False, f"REVOCATION_ROLLBACK: seq {seq} < HWM {high_seq}", 15
+            if seq == high_seq:
+                if snap_digest != high_digest:
+                    return False, f"REVOCATION_EQUIVOCATION: seq {seq} digest mismatch", 15
+            elif seq == high_seq + 1 and high_digest:
+                if prev_digest != high_digest:
+                    return False, f"REVOCATION_CHAIN_BROKEN: previous_snapshot_digest mismatch at seq {seq}", 15
+            elif seq > high_seq + 1 and high_seq > 0:
+                if not prev_digest:
+                    return False, f"REVOCATION_CHAIN_BROKEN: missing previous_snapshot_digest on jump to seq {seq}", 15
+                chain_proof = revocations.get("chain_proof")
+                chain_verified = False
+                if isinstance(chain_proof, list) and jwks is not None and len(chain_proof) == (seq - high_seq - 1):
+                    link_digest = high_digest
+                    chain_verified = True
+                    for offset, step_snap in enumerate(chain_proof, start=1):
+                        exp_step_seq = high_seq + offset
+                        if not isinstance(step_snap, dict) or step_snap.get("sequence") != exp_step_seq:
+                            chain_verified = False
+                            break
+                        if step_snap.get("previous_snapshot_digest") != link_digest:
+                            chain_verified = False
+                            break
+                        s_ok, _, _ = verify_revocations_manifest(
+                            step_snap,
+                            jwks,
+                            force_stdlib=force_stdlib,
+                            require_native_crypto=require_native_crypto,
+                            require_sequence=True,
+                        )
+                        if not s_ok:
+                            chain_verified = False
+                            break
+                        link_digest = str(step_snap.get("snapshot_digest") or "")
+                    if chain_verified and link_digest != prev_digest:
+                        chain_verified = False
+                checkpoint_verified = (approved_checkpoint_seq is not None and approved_checkpoint_seq == seq)
+                if require_existing_state and not (chain_verified or checkpoint_verified):
+                    return False, f"REVOCATION_UNJUSTIFIED_SEQUENCE_JUMP: jump {high_seq} -> {seq} lacks verifiable chain_proof or signed enterprise checkpoint", 15
+
+            delta_mono = (cur_mono - prev_mono) if (prev_boot == cur_boot and prev_mono > 0 and cur_mono >= prev_mono) else 0.0
+            new_hwm = {
+                "schema": "ouroboros.revocation_hwm.v1",
+                "boot_id": cur_boot,
+                "highest_sequence": seq,
+                "highest_snapshot_digest": snap_digest,
+                "highest_generated_at": gen_at,
+                "max_observed_utc": max(observed_floor, now_ts),
+                "last_monotonic_sec": cur_mono,
+                "cumulative_monotonic_sec": round(cum_mono + delta_mono, 3),
+            }
+            if monotonic_state_cmd:
+                w_ok, w_err = _write_monotonic_witness(
+                    monotonic_state_cmd,
+                    {"revocation_sequence": seq, "snapshot_digest": snap_digest},
+                )
+                if not w_ok:
+                    return False, w_err, 22
+            try:
+                atomic_write_json(state_path, new_hwm)
+                _append_hwm_audit(
+                    state_path,
+                    {
+                        "action": "init" if init_state else "verify",
+                        "prev_sequence": high_seq,
+                        "new_sequence": seq,
+                        "snapshot_digest": snap_digest,
+                        "ts": int(now_ts),
+                    },
+                )
+            except Exception as exc:
+                return False, f"STATE_PERSISTENCE_FAILED: {exc}", 22
+            return True, "OK", 0
+    except RuntimeError as exc:
+        return False, str(exc), 22
 
 
 def verify_bundle(
@@ -634,8 +855,16 @@ def verify_bundle(
     min_approvers: int = 2,
     init_revocation_state: bool = False,
     rules_manifest: dict[str, Any] | None = None,
+    monotonic_state_cmd: list[str] | None = None,
 ) -> tuple[int, str, dict[str, Any] | None]:
     now_ts = time.time() if now is None else float(now)
+
+    if exit_profile not in ("legacy", "sealed"):
+        return (16, f"SEALED_POLICY_VIOLATION: invalid exit_profile {exit_profile!r}", None)
+    if exit_profile == "sealed":
+        freshness_policy = "sealed-72h"
+        if allow_missing_revocations or allow_failed_audit:
+            return (16, "SEALED_POLICY_VIOLATION: sealed profile prohibits allow_missing_revocations and allow_failed_audit", None)
 
     def _ret(legacy_code: int, sealed_code: int, message: str, stmt: dict[str, Any] | None) -> tuple[int, str, dict[str, Any] | None]:
         code = sealed_code if exit_profile == "sealed" else legacy_code
@@ -647,12 +876,13 @@ def verify_bundle(
             jwks,
             force_stdlib=force_stdlib,
             require_native_crypto=require_native_crypto,
+            expected_role="vendor_attestation",
         )
     except RuntimeError as exc:
         return _ret(2, 22, str(exc), None)
 
     if not ok or statement is None or payload_bytes is None or payload_type is None or v_sig is None:
-        return _ret(2, 12 if "UNKNOWN_KEY" in err else 11, err, None)
+        return _ret(2, 12 if _is_key_error_msg(err) else 11, err, None)
 
     if payload_type != "application/vnd.in-toto+json":
         return _ret(2, 10, f"SCHEMA_OR_SERIALIZATION_INVALID: unexpected DSSE payloadType {payload_type!r}", statement)
@@ -679,8 +909,10 @@ def verify_bundle(
         rm_kid = rules_manifest.get("signing_kid")
         rm_sig = rules_manifest.get("signature_b64u")
         rm_dig = str(rules_manifest.get("rules_manifest_digest") or "")
-        keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
-        rm_jwk = keys_by_kid.get(rm_kid)
+        rm_keys, rm_jerr, rm_jcode = _index_jwks_strict(jwks)
+        if rm_keys is None:
+            return _ret(2, rm_jcode, rm_jerr, statement)
+        rm_jwk = rm_keys.get(rm_kid) if isinstance(rm_kid, str) else None
         if not rm_jwk or not isinstance(rm_sig, str) or not rm_dig:
             return _ret(2, 11, "SIGNATURE_INVALID: rules-manifest missing signing_kid, digest, or signature", statement)
         try:
@@ -721,26 +953,16 @@ def verify_bundle(
                 if isinstance(rk, dict) and rk.get("kid") == v_kid:
                     return _ret(4, 13, f"REVOKED: vendor signing key '{v_kid}' is revoked", statement)
 
-        if revocation_state_path is not None:
-            stmt_issued = float(raw_issued)
-            hwm_ok, hwm_err, hwm_sealed = _check_and_update_revocation_hwm(
-                revocations,
-                revocation_state_path,
-                now_ts,
-                stmt_issued,
-                init_state=init_revocation_state,
-                require_existing_state=(exit_profile == "sealed" or freshness_policy == "sealed-72h"),
-            )
-            if not hwm_ok:
-                return _ret(4, hwm_sealed, hwm_err, statement)
-
-    # Dual-trust enterprise co-signature (INV-01)
+    # Dual-trust enterprise co-signature (INV-01) — enforced BEFORE HWM state writes
     risk_class = "medium"
+    approved_ckpt: int | None = None
+    if exit_profile == "sealed" and (enterprise_jwks is None or enterprise_approval is None):
+        return _ret(7, 23, "ENTERPRISE_APPROVAL_REQUIRED: sealed profile requires both --enterprise-key and --enterprise-approval", statement)
     if (enterprise_jwks is not None) != (enterprise_approval is not None):
         return _ret(7, 23, "ENTERPRISE_APPROVAL_REQUIRED: pass both --enterprise-key and --enterprise-approval", statement)
     if enterprise_jwks is not None and enterprise_approval is not None:
         pae = dsse_pae(payload_type, payload_bytes)
-        ent_ok, ent_err, ent_sealed, risk_class = _verify_enterprise_approval(
+        ent_ok, ent_err, ent_sealed, risk_class, approved_ckpt = _verify_enterprise_approval(
             enterprise_approval,
             enterprise_jwks,
             jwks,
@@ -755,6 +977,27 @@ def verify_bundle(
         )
         if not ent_ok:
             return _ret(7, ent_sealed, ent_err, statement)
+
+    # Monotonic Revocation High-Water Mark (INV-05)
+    if exit_profile == "sealed" and revocation_state_path is None:
+        return _ret(4, 22, "STATE_MISSING: sealed profile requires --revocation-state", statement)
+    if revocations is not None and revocation_state_path is not None:
+        stmt_issued = float(raw_issued)
+        hwm_ok, hwm_err, hwm_sealed = _check_and_update_revocation_hwm(
+            revocations,
+            revocation_state_path,
+            now_ts,
+            stmt_issued,
+            init_state=init_revocation_state,
+            require_existing_state=(exit_profile == "sealed" or freshness_policy == "sealed-72h"),
+            jwks=jwks,
+            force_stdlib=force_stdlib,
+            require_native_crypto=require_native_crypto,
+            approved_checkpoint_seq=approved_ckpt,
+            monotonic_state_cmd=monotonic_state_cmd,
+        )
+        if not hwm_ok:
+            return _ret(4, hwm_sealed, hwm_err, statement)
 
     # Freshness evaluation (legacy 168h vs sealed-72h 4-state policy)
     freshness_state = "NORMAL"
@@ -847,10 +1090,16 @@ def verify_bundle(
             return _ret(5, 14, f"SUBJECT_MISMATCH: artifact sha512 {want_a512} not bound in DSSE subjects", statement)
 
     backend = "cryptography-openssl" if (_HAS_CRYPTOGRAPHY and not force_stdlib) else "python-stdlib-p256"
+    if exit_profile == "sealed":
+        return (
+            0,
+            f"VALID [OS-SEALED-01] ({backend}+enterprise-cosigned, freshness={freshness_state}): {predicate.get('repository')} nonce #{nonce} verified offline",
+            statement,
+        )
     dual_tag = "+enterprise-cosigned" if enterprise_approval is not None else ""
     return (
         0,
-        f"VALID ({backend}{dual_tag}, freshness={freshness_state}): {predicate.get('repository')} nonce #{nonce} verified offline",
+        f"VALID [VENDOR-ONLY-NON-SEALED] ({backend}{dual_tag}, freshness={freshness_state}): {predicate.get('repository')} nonce #{nonce} verified offline",
         statement,
     )
 
@@ -864,6 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enterprise-approval", help="Path to Enterprise Deployment Approval DSSE JSON envelope")
     parser.add_argument("--revocation-state", help="Path to persistent revocation high-water mark JSON")
     parser.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM state file when absent")
+    parser.add_argument("--monotonic-state-cmd", help="Optional external/TPM monotonic state command supporting 'read' and 'write'")
     parser.add_argument("--rules-manifest", help="Optional path to signed rules-manifest.json to bind passport rules_manifest_digest")
     parser.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (sealed-72h, sealed exit codes, dual-trust + HWM required)")
     parser.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="legacy")
@@ -943,6 +1193,7 @@ def main(argv: list[str] | None = None) -> int:
         exit_profile=args.exit_profile,
         init_revocation_state=args.init_revocation_state,
         rules_manifest=rules_manifest,
+        monotonic_state_cmd=shlex.split(args.monotonic_state_cmd) if args.monotonic_state_cmd else None,
     )
     return _emit(code, msg)
 

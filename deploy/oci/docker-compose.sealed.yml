@@ -8,6 +8,7 @@ services:
     cap_drop: ["ALL"]
     security_opt:
       - no-new-privileges:true
+      - seccomp:./seccomp-mcp-strict.json
     pids_limit: 128
     mem_limit: 256m
     cpus: "0.5"
@@ -33,6 +34,10 @@ services:
       - /var/lib/ouroboros/trust/enterprise-approval.dsse.json
       - --revocation-state
       - /var/lib/ouroboros/state/revocation-hwm.json
+      - --quarantine-state
+      - /var/lib/ouroboros/state/quarantine-state.json
+      - --pin-target
+      - oci_image:registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     ports:
       - "127.0.0.1:8787:8787"
     tmpfs:
@@ -44,13 +49,15 @@ services:
       - mcp-uds:/run/mcp
 
   mcp-backend:
-    image: registry.local/mcp/server@sha256:REPLACE_WITH_VERIFIED_OCI_DIGEST
+    # Replace digest with your verified OCI image digest matching --pin-target above
+    image: registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     user: "10041:10041"
     network_mode: "none"
     read_only: true
     cap_drop: ["ALL"]
     security_opt:
       - no-new-privileges:true
+      - seccomp:./seccomp-mcp-strict.json
       - seccomp:./seccomp-mcp-strict.json
     pids_limit: 128
     mem_limit: 512m

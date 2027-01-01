@@ -13,8 +13,10 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -90,6 +92,8 @@ def create_enterprise_approval(
     kid: str = "",
 ) -> dict[str, Any]:
     """Create a Dual-Trust Enterprise Deployment Approval DSSE envelope bound to vendor PAE & sig."""
+    if type(minimum_revocation_sequence) is not int or minimum_revocation_sequence < 0:
+        raise ValueError("minimum_revocation_sequence must be a non-negative integer")
     now_ts = int(time.time() if now is None else now)
     pt = str(passport_bundle["payloadType"])
     pbytes = base64.b64decode(passport_bundle["payload"], validate=True)
@@ -228,6 +232,7 @@ def verify_airgap_bundle(
     exit_profile: str = "sealed",
     now: float | None = None,
     init_revocation_state: bool = False,
+    monotonic_state_cmd: list[str] | None = None,
 ) -> tuple[int, str]:
     """Verify a .osb.tar.gz (or directory) air-gap bundle strictly in memory without extractall()."""
     try:
@@ -333,6 +338,10 @@ def verify_airgap_bundle(
 
     if exit_profile == "sealed" and ent_approval is None:
         return 23, "ENTERPRISE_APPROVAL_REQUIRED: sealed air-gap bundle missing enterprise-approval.dsse.json"
+    if exit_profile == "sealed":
+        freshness_policy = "sealed-72h"
+        if revocation_state_path is None:
+            return 22, "STATE_MISSING: sealed air-gap verification requires --revocation-state"
 
     if m_kid:
         for rk in revocations.get("revoked_kids") or []:
@@ -352,6 +361,7 @@ def verify_airgap_bundle(
         exit_profile=exit_profile,
         init_revocation_state=init_revocation_state,
         rules_manifest=rules_manifest,
+        monotonic_state_cmd=monotonic_state_cmd,
     )
     if code != 0 or stmt is None:
         return code, msg
@@ -380,7 +390,9 @@ def _verify_multi_sig_dsse(
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if not isinstance(envelope, dict) or not isinstance(jwks, dict):
         return False, "malformed DSSE or JWKS", None
-    keys_by_kid = {k.get("kid"): k for k in jwks.get("keys", []) if isinstance(k, dict) and k.get("kid")}
+    keys_by_kid, jwks_err, _ = verifier._index_jwks_strict(jwks, expected_role="break_glass")
+    if keys_by_kid is None:
+        return False, jwks_err, None
     pt = envelope.get("payloadType")
     pb64 = envelope.get("payload")
     sigs = envelope.get("signatures") or []
@@ -431,9 +443,15 @@ def verify_promotion_transition(
     state_out_path: Path | None = None,
     init_promotion: bool = False,
     now: float | None = None,
+    monotonic_state_cmd: list[str] | None = None,
+    slots_dir: Path | None = None,
+    active_link: Path | None = None,
+    healthcheck_cmd: list[str] | None = None,
 ) -> tuple[int, str]:
     """Verify Schema E monotonic promotion / anti-rollback state transition (returns §7 exit codes)."""
     now_ts = time.time() if now is None else float(now)
+    if state_out_path is None:
+        return 22, "STATE_MISSING: --state-out is required for durable promotion state persistence"
     if enterprise_jwks is None or candidate_envelope is None:
         return 11, "PROMOTION_SIGNATURE_INVALID: --candidate must be a DSSE envelope verified against --enterprise-key"
 
@@ -443,6 +461,38 @@ def verify_promotion_transition(
     if stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
         return 10, "SCHEMA_OR_SERIALIZATION_INVALID: candidate missing promotion-state/v1 predicateType"
     cand = stmt.get("predicate") or {}
+
+    req_keys = ("promotion_sequence", "release_sequence", "approval_sequence", "active_slot", "active_version", "minimum_permitted_release_sequence", "last_revocation_sequence")
+    for k in req_keys:
+        if k not in cand:
+            return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: missing {k}"
+    for fname in ("promotion_sequence", "release_sequence", "minimum_permitted_release_sequence", "approval_sequence", "last_revocation_sequence"):
+        cv = cand.get(fname)
+        if type(cv) is not int or (fname != "last_revocation_sequence" and cv < 1) or (fname == "last_revocation_sequence" and cv < 0):
+            return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: {fname} must be a valid integer"
+    slot_name = str(cand.get("active_slot") or "").strip()
+    if not slot_name or not re.fullmatch(r"[A-Za-z0-9._-]+", slot_name):
+        return 10, "SCHEMA_OR_SERIALIZATION_INVALID: invalid active_slot identifier"
+
+    disk_cur: dict[str, Any] | None = None
+    disk_used_bg_ids: set[str] = set()
+    if state_out_path.exists():
+        if init_promotion:
+            return 15, f"ANTI_ROLLBACK_VIOLATION: cannot --init-promotion when durable --state-out ({state_out_path}) already exists"
+        try:
+            disk_env = verifier.loads_strict(state_out_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return 22, f"STATE_CORRUPT: unreadable durable promotion state ({exc})"
+        d_ok, d_err, d_stmt, _, _, _, _ = verifier.verify_dsse_envelope(disk_env, enterprise_jwks)
+        if not d_ok or d_stmt is None:
+            return 11 if "SIGNATURE" in d_err else 12, f"PROMOTION_SIGNATURE_INVALID: durable state_out_path invalid ({d_err})"
+        if d_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
+            return 10, "SCHEMA_OR_SERIALIZATION_INVALID: durable state_out_path missing promotion-state/v1 predicateType"
+        disk_cur = d_stmt.get("predicate") or {}
+        disk_used_bg_ids = {str(x).strip() for x in (disk_cur.get("used_break_glass_ids") or []) if str(x).strip()}
+        d_bg = disk_cur.get("break_glass")
+        if isinstance(d_bg, dict) and d_bg.get("used") and d_bg.get("authorization_id"):
+            disk_used_bg_ids.add(str(d_bg["authorization_id"]).strip())
 
     cur: dict[str, Any] | None = None
     if current_envelope is not None:
@@ -454,14 +504,58 @@ def verify_promotion_transition(
         cur = c_stmt.get("predicate") or {}
     elif current_state is not None:
         return 11, "PROMOTION_SIGNATURE_INVALID: --current must be an enterprise-signed DSSE envelope"
+    elif disk_cur is not None:
+        cur = disk_cur
     elif not init_promotion:
         return 22, "STATE_MISSING: current promotion state missing; pass --init-promotion to initialize"
 
-    req_keys = ("promotion_sequence", "release_sequence", "approval_sequence", "active_slot", "active_version", "minimum_permitted_release_sequence", "last_revocation_sequence")
-    for k in req_keys:
-        if k not in cand:
-            return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: missing {k}"
+    if disk_cur is not None and cur is not None:
+        for fname in ("promotion_sequence", "release_sequence", "minimum_permitted_release_sequence", "approval_sequence", "last_revocation_sequence"):
+            if type(cur.get(fname)) is not int or type(disk_cur.get(fname)) is not int:
+                return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: {fname} must be a strict integer"
+            if int(cur[fname]) < int(disk_cur[fname]):
+                return 15, f"ANTI_ROLLBACK_VIOLATION: --current {fname}={cur[fname]} < durable --state-out {disk_cur[fname]}"
+        if cur["promotion_sequence"] == disk_cur["promotion_sequence"] and cur != disk_cur:
+            return 15, "ANTI_ROLLBACK_VIOLATION: --current diverges from durable --state-out at same promotion_sequence"
+        cur_bg_check = {str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()}
+        c_bg_check = cur.get("break_glass")
+        if isinstance(c_bg_check, dict) and c_bg_check.get("used") and c_bg_check.get("authorization_id"):
+            cur_bg_check.add(str(c_bg_check["authorization_id"]).strip())
+        if not disk_used_bg_ids.issubset(cur_bg_check):
+            return 25, "RECOVERY_AUTH_INVALID: --current dropped historical used_break_glass_ids recorded in --state-out"
 
+    hw_used_bg_ids: set[str] = set()
+    if monotonic_state_cmd:
+        try:
+            hw_proc = subprocess.run([*monotonic_state_cmd, "read"], capture_output=True, text=True, timeout=15, check=False)
+        except Exception as exc:
+            return 22, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+        if hw_proc.returncode != 0:
+            return 22, f"STATE_MONOTONIC_CMD_FAILED: read exited {hw_proc.returncode}: {hw_proc.stderr.strip()}"
+        hw_out = hw_proc.stdout.strip()
+        if hw_out:
+            try:
+                if hw_out.lstrip().startswith("{"):
+                    hw_obj = verifier.loads_strict(hw_out)
+                    hw_prom = int(hw_obj.get("promotion_sequence") or 0)
+                    hw_rev = int(hw_obj.get("last_revocation_sequence") or 0)
+                    hw_used_bg_ids = {str(x).strip() for x in (hw_obj.get("used_break_glass_ids") or []) if str(x).strip()}
+                else:
+                    hw_prom = int(hw_out)
+                    hw_rev = 0
+            except Exception as exc:
+                return 22, f"STATE_MONOTONIC_CMD_INVALID: {exc}"
+            if init_promotion and hw_prom > 0:
+                return 15, f"ANTI_ROLLBACK_VIOLATION: monotonic witness already at promotion_sequence={hw_prom} on --init-promotion"
+            if cand["promotion_sequence"] <= hw_prom or cand["last_revocation_sequence"] < hw_rev:
+                return 15, f"ANTI_ROLLBACK_VIOLATION: candidate (prom={cand['promotion_sequence']}, rev={cand['last_revocation_sequence']}) behind monotonic witness (prom={hw_prom}, rev={hw_rev})"
+
+    bg = cand.get("break_glass") or {}
+    is_break_glass = bool(isinstance(bg, dict) and bg.get("used"))
+    if cur is None and is_break_glass:
+        return 25, "RECOVERY_AUTH_INVALID: break-glass downgrade not permitted on --init-promotion"
+
+    new_used_bg_ids = set(disk_used_bg_ids) | set(hw_used_bg_ids)
     if cur is not None:
         int_fields = (
             ("promotion_sequence", cand.get("promotion_sequence"), cur.get("promotion_sequence")),
@@ -484,13 +578,10 @@ def verify_promotion_transition(
         o_app = cur["approval_sequence"]
         c_rev = cand["last_revocation_sequence"]
         o_rev = cur["last_revocation_sequence"]
-        used_bg_ids = {str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()}
+        used_bg_ids = {str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()} | set(disk_used_bg_ids) | set(hw_used_bg_ids)
         cur_bg = cur.get("break_glass")
         if isinstance(cur_bg, dict) and cur_bg.get("used") and cur_bg.get("authorization_id"):
             used_bg_ids.add(str(cur_bg["authorization_id"]).strip())
-
-        bg = cand.get("break_glass") or {}
-        is_break_glass = bool(isinstance(bg, dict) and bg.get("used"))
 
         if c_prom <= o_prom:
             return 15, f"ANTI_ROLLBACK_VIOLATION: promotion_sequence {c_prom} <= {o_prom}"
@@ -519,7 +610,7 @@ def verify_promotion_transition(
             if not auth_id or auth_id in used_bg_ids:
                 return 25, f"RECOVERY_AUTH_INVALID: missing or replayed authorization_id {auth_id!r}"
             cand_bg_auth = str(bg.get("authorization_id") or "").strip() if isinstance(bg, dict) else ""
-            if cand_bg_auth and cand_bg_auth != auth_id:
+            if cand_bg_auth != auth_id:
                 return 25, f"RECOVERY_AUTH_INVALID: candidate break_glass.authorization_id mismatch ({cand_bg_auth!r} != {auth_id!r})"
             bg_na = bg_pred.get("not_after")
             if isinstance(bg_na, bool) or not isinstance(bg_na, (int, float)) or now_ts > float(bg_na):
@@ -544,10 +635,77 @@ def verify_promotion_transition(
             cand_used = {str(x).strip() for x in cand_used_raw if str(x).strip()}
             if not used_bg_ids.issubset(cand_used):
                 return 25, "RECOVERY_AUTH_INVALID: candidate dropped historical used_break_glass_ids"
+            if is_break_glass and "used_break_glass_ids" in cand and not expected_used.issubset(cand_used):
+                return 25, "RECOVERY_AUTH_INVALID: candidate omitted newly consumed break-glass authorization_id"
+        new_used_bg_ids = expected_used
 
-    if state_out_path is not None:
+    if (slots_dir is not None) != (active_link is not None):
+        return 10, "SCHEMA_OR_SERIALIZATION_INVALID: --slots-dir and --active-link must be provided together"
+    target_slot: Path | None = None
+    if slots_dir is not None and active_link is not None:
+        slots_root = slots_dir.resolve()
+        target_slot = (slots_root / slot_name).resolve()
+        if slots_root not in target_slot.parents or not target_slot.is_dir():
+            return 14, f"ARTIFACT_MISMATCH: target slot directory {slot_name!r} missing under {slots_root}"
+        if healthcheck_cmd:
+            try:
+                hc = subprocess.run([*healthcheck_cmd, str(target_slot)], capture_output=True, text=True, timeout=30, check=False)
+            except Exception as exc:
+                return 16, f"SLOT_HEALTHCHECK_FAILED: {exc}"
+            if hc.returncode != 0:
+                return 16, f"SLOT_HEALTHCHECK_FAILED: leaving prior active slot untouched (rc={hc.returncode})"
+
+    if monotonic_state_cmd:
         try:
-            verifier.atomic_write_json(state_out_path, candidate_envelope)
+            hw_w = subprocess.run(
+                [*monotonic_state_cmd, "write"],
+                input=json.dumps(
+                    {
+                        "promotion_sequence": cand["promotion_sequence"],
+                        "release_sequence": cand["release_sequence"],
+                        "approval_sequence": cand["approval_sequence"],
+                        "minimum_permitted_release_sequence": cand["minimum_permitted_release_sequence"],
+                        "last_revocation_sequence": cand["last_revocation_sequence"],
+                        "used_break_glass_ids": sorted(new_used_bg_ids),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
         except Exception as exc:
-            return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
+            return 22, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+        if hw_w.returncode != 0:
+            return 22, f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
+
+    prev_link_target: str | None = None
+    switched_link = False
+    if target_slot is not None and active_link is not None:
+        try:
+            if active_link.is_symlink():
+                prev_link_target = os.readlink(active_link)
+            active_link.parent.mkdir(parents=True, exist_ok=True)
+            tmp_link = active_link.parent / f".{active_link.name}.tmp.{os.getpid()}"
+            tmp_link.unlink(missing_ok=True)
+            os.symlink(str(target_slot), str(tmp_link), target_is_directory=True)
+            os.replace(str(tmp_link), str(active_link))
+            switched_link = True
+        except Exception as exc:
+            return 22, f"SLOT_SWITCH_FAILED: {exc}"
+
+    try:
+        verifier.atomic_write_json(state_out_path, candidate_envelope)
+    except Exception as exc:
+        if switched_link and active_link is not None and prev_link_target is not None:
+            try:
+                rb_link = active_link.parent / f".{active_link.name}.rb.{os.getpid()}"
+                rb_link.unlink(missing_ok=True)
+                os.symlink(prev_link_target, str(rb_link), target_is_directory=True)
+                os.replace(str(rb_link), str(active_link))
+            except Exception:
+                pass
+        return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
     return 0, f"PROMOTION_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"

@@ -4,20 +4,22 @@
   "syscalls": [
     {
       "names": [
-        "read", "write", "openat", "close", "fstat", "newfstatat", "statx", "lseek",
+        "read", "write", "open", "openat", "close", "stat", "lstat", "fstat", "newfstatat", "statx", "lseek",
         "mmap", "mprotect", "munmap", "madvise", "brk", "rt_sigaction", "rt_sigprocmask",
         "rt_sigreturn", "ioctl", "pread64", "pwrite64", "readv", "writev",
-        "access", "faccessat", "faccessat2", "pipe2", "dup", "dup2", "dup3",
+        "access", "faccessat", "faccessat2", "pipe", "pipe2", "dup", "dup2", "dup3",
+        "mkdir", "mkdirat", "rename", "renameat", "renameat2", "unlink", "unlinkat",
+        "chmod", "fchmod", "fchmodat", "fchmodat2", "umask", "readlink", "readlinkat",
         "getpid", "gettid", "getuid", "geteuid", "getgid", "getegid",
-        "socket", "socketpair", "connect", "accept4", "sendto", "recvfrom",
+        "socket", "socketpair", "connect", "accept", "accept4", "sendto", "recvfrom",
         "recvmsg", "sendmsg", "shutdown", "bind", "listen", "getsockname",
         "getpeername", "setsockopt", "getsockopt", "clone", "clone3", "execve",
-        "exit", "exit_group", "wait4", "uname", "fcntl", "flock", "fsync",
-        "fdatasync", "getcwd", "readlinkat", "getdents64", "clock_gettime",
-        "clock_nanosleep", "nanosleep", "poll", "ppoll", "epoll_create1",
+        "exit", "exit_group", "wait4", "waitid", "uname", "fcntl", "flock", "fsync",
+        "fdatasync", "getcwd", "getdents64", "clock_gettime", "close_range",
+        "clock_nanosleep", "nanosleep", "poll", "ppoll", "select", "pselect6", "epoll_create1",
         "epoll_ctl", "epoll_wait", "epoll_pwait", "eventfd2", "futex",
         "set_tid_address", "set_robust_list", "rseq", "getrandom", "prlimit64",
-        "arch_prctl", "sigaltstack", "sched_getaffinity"
+        "arch_prctl", "prctl", "sysinfo", "tgkill", "sched_yield", "sigaltstack", "sched_getaffinity"
       ],
       "action": "SCMP_ACT_ALLOW"
     },

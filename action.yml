@@ -1,5 +1,5 @@
 name: "Ouroboros Sentinel Security Audit"
-description: "Layer-1 deterministic 16-check Python AST + TypeScript/JS MCP security auditor with SARIF 2.1.0 GitHub Code Scanning output."
+description: "Layer-1 deterministic 17-rule ORS-1.1 Python AST + TypeScript/JS MCP security auditor with SARIF 2.1.0 GitHub Code Scanning output."
 branding:
   icon: "shield"
   color: "blue"

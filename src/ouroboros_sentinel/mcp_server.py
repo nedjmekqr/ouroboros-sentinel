@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = "ouroboros-sentinel"
-SERVER_VERSION = "3.11.3"
+SERVER_VERSION = "3.12.3"
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 DEFAULT_EDGE_URL = "https://api.ouroboros-sentinel.dev"
@@ -381,8 +381,9 @@ def _parse_response_body(raw_bytes: bytes) -> Any:
     if not text:
         return {}
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        from . import verifier
+        return verifier.loads_strict(text)
+    except (json.JSONDecodeError, ValueError):
         return {"raw_response": text}
 
 
@@ -971,14 +972,16 @@ class OuroborosMCPServer:
             if not line:
                 continue
             try:
-                request = json.loads(line)
-            except json.JSONDecodeError as exc:
+                from . import verifier
+                request = verifier.loads_strict(line)
+            except (json.JSONDecodeError, ValueError) as exc:
+                msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {
                         "code": -32700,
-                        "message": f"Parse error: {exc.msg}",
+                        "message": f"Parse error: {msg}",
                     },
                 }
                 out_stream.write(json.dumps(err_resp) + "\n")

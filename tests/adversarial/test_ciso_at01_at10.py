@@ -150,7 +150,10 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
                 enterprise_approval_path=p / "app.json",
                 artifacts=[art],
             )
-            rc, msg = airgap.verify_airgap_bundle(bundle_gz, jwks_path=p / "jwks.json", enterprise_key_path=p / "iak.json", now=self.now)
+            rc, msg = airgap.verify_airgap_bundle(
+                bundle_gz, jwks_path=p / "jwks.json", enterprise_key_path=p / "iak.json",
+                revocation_state_path=p / "hwm.json", init_revocation_state=True, now=self.now,
+            )
             self.assertEqual(rc, 0, msg)
 
             # Tamper artifact byte inside tar.gz -> Exit 14
@@ -163,7 +166,10 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
                     ti = tarfile.TarInfo(m.name)
                     ti.size = len(data)
                     dst.addfile(ti, io.BytesIO(data))
-            rc2, _ = airgap.verify_airgap_bundle(tampered_gz, jwks_path=p / "jwks.json", enterprise_key_path=p / "iak.json", now=self.now)
+            rc2, _ = airgap.verify_airgap_bundle(
+                tampered_gz, jwks_path=p / "jwks.json", enterprise_key_path=p / "iak.json",
+                revocation_state_path=p / "hwm.json", now=self.now,
+            )
             self.assertEqual(rc2, 14)
 
             # Duplicate JSON key smuggling -> Exit 10
@@ -189,45 +195,76 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
     def test_at03_revocation_replay_rollback_and_clock_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             hwm = Path(td) / "rev_hwm.json"
+            app_hwm = airgap.create_enterprise_approval(
+                self.passport, self.e_priv_jwk,
+                approvers=["alice@acme.corp", "bob@acme.corp"],
+                risk_class="low", minimum_revocation_sequence=1, now=self.now - 10000,
+            )
             # Accept seq 185
-            rc1, msg1, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now, revocation_state_path=hwm, exit_profile="sealed", init_revocation_state=True)
+            rc1, msg1, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=self.now,
+                enterprise_jwks=self.e_jwks, enterprise_approval=app_hwm,
+                revocation_state_path=hwm, exit_profile="sealed", init_revocation_state=True,
+            )
             self.assertEqual(rc1, 0, msg1)
             # Idempotent exact replay -> Exit 0
-            rc_idem, _, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now + 10, revocation_state_path=hwm, exit_profile="sealed")
+            rc_idem, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=self.now + 10,
+                enterprise_jwks=self.e_jwks, enterprise_approval=app_hwm,
+                revocation_state_path=hwm, exit_profile="sealed",
+            )
             self.assertEqual(rc_idem, 0)
             # Rollback seq 184 -> Exit 15
             rev184 = _make_revocations(self.v_priv, "vendor-p256-v1", seq=184, gen_at=self.now - 120)
-            rc_rb, _, _ = verifier.verify_bundle(self.passport, self.v_jwks, rev184, now=self.now + 20, revocation_state_path=hwm, exit_profile="sealed")
+            rc_rb, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, rev184, now=self.now + 20,
+                enterprise_jwks=self.e_jwks, enterprise_approval=app_hwm,
+                revocation_state_path=hwm, exit_profile="sealed",
+            )
             self.assertEqual(rc_rb, 15)
             # Equivocation same seq 185 different digest -> Exit 15
             rev185_alt = _make_revocations(self.v_priv, "vendor-p256-v1", seq=185, gen_at=self.now - 50)
-            rc_eq, _, _ = verifier.verify_bundle(self.passport, self.v_jwks, rev185_alt, now=self.now + 20, revocation_state_path=hwm, exit_profile="sealed")
+            rc_eq, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, rev185_alt, now=self.now + 20,
+                enterprise_jwks=self.e_jwks, enterprise_approval=app_hwm,
+                revocation_state_path=hwm, exit_profile="sealed",
+            )
             self.assertEqual(rc_eq, 15)
             # Clock rollback -> Exit 19
-            rc_clk, _, _ = verifier.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now - 5000, revocation_state_path=hwm, exit_profile="sealed")
+            rc_clk, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=self.now - 5000,
+                enterprise_jwks=self.e_jwks, enterprise_approval=app_hwm,
+                revocation_state_path=hwm, exit_profile="sealed",
+            )
             self.assertEqual(rc_clk, 19)
 
     def test_at04_stale_72h_degraded_trust_policy(self) -> None:
         # 50h old -> DEGRADED: blocked for high-risk, allowed only with --allow-degraded + low risk
         t_50h = self.rev1["generated_at"] + 50 * 3600
-        rc_blk, _, _ = verifier.verify_bundle(
-            self.passport, self.v_jwks, self.rev1, now=t_50h,
-            enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
-            freshness_policy="sealed-72h", allow_degraded=False, exit_profile="sealed",
-        )
-        self.assertEqual(rc_blk, 13)
-        rc_low, _, _ = verifier.verify_bundle(
-            self.passport, self.v_jwks, self.rev1, now=t_50h,
-            enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
-            freshness_policy="sealed-72h", allow_degraded=True, exit_profile="sealed",
-        )
-        self.assertEqual(rc_low, 0)
-        # 73h old -> EXPIRED unconditionally
-        rc_exp, _, _ = verifier.verify_bundle(
-            self.passport, self.v_jwks, self.rev1, now=self.rev1["generated_at"] + 73 * 3600,
-            enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
-            freshness_policy="sealed-72h", allow_degraded=True, exit_profile="sealed",
-        )
+        with tempfile.TemporaryDirectory() as td:
+            hwm = Path(td) / "hwm.json"
+            rc_blk, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=t_50h,
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=hwm, init_revocation_state=True,
+                freshness_policy="sealed-72h", allow_degraded=False, exit_profile="sealed",
+            )
+            self.assertEqual(rc_blk, 13)
+            rc_low, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=t_50h,
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=hwm,
+                freshness_policy="sealed-72h", allow_degraded=True, exit_profile="sealed",
+            )
+            self.assertEqual(rc_low, 0)
+            # 73h old -> EXPIRED unconditionally
+            rc_exp, _, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=self.rev1["generated_at"] + 73 * 3600,
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=hwm,
+                freshness_policy="sealed-72h", allow_degraded=True, exit_profile="sealed",
+            )
+            self.assertEqual(rc_exp, 13)
         self.assertEqual(rc_exp, 13)
 
     def test_at05_unchanged_manifest_changed_executable_blocked(self) -> None:
@@ -343,8 +380,6 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
         s_105_env = _prom_env(s_105)
         s_104_bad = dict(s_105, promotion_sequence=201, approval_sequence=306, release_sequence=104, active_slot="B", active_version="1.4.0")
         s_104_bad_env = _prom_env(s_104_bad)
-        self.assertEqual(airgap.verify_promotion_transition(s_104_bad, None, enterprise_jwks=ent_jwks2, candidate_envelope=s_104_bad_env, current_envelope=s_105_env)[0], 15)
-
         # Authorized dual-custodian break-glass recovery (2 distinct keyid signatures) -> Exit 0
         bg_stmt = {
             "_type": "https://in-toto.io/Statement/v1",
@@ -370,7 +405,25 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
         }
         s_104_bg = dict(s_104_bad, break_glass={"used": True, "authorization_id": "BG-99"})
         s_104_bg_env = _prom_env(s_104_bg)
-        self.assertEqual(airgap.verify_promotion_transition(s_104_bg, None, enterprise_jwks=ent_jwks2, candidate_envelope=s_104_bg_env, current_envelope=s_105_env, break_glass_envelope=bg_env, now=self.now)[0], 0)
+        with tempfile.TemporaryDirectory() as td_prom:
+            prom_state = Path(td_prom) / "prom_state.dsse.json"
+            prom_state.write_text(json.dumps(s_105_env), encoding="utf-8")
+            self.assertEqual(
+                airgap.verify_promotion_transition(
+                    s_104_bad, None, enterprise_jwks=ent_jwks2,
+                    candidate_envelope=s_104_bad_env, current_envelope=s_105_env,
+                    state_out_path=prom_state,
+                )[0],
+                15,
+            )
+            self.assertEqual(
+                airgap.verify_promotion_transition(
+                    s_104_bg, None, enterprise_jwks=ent_jwks2,
+                    candidate_envelope=s_104_bg_env, current_envelope=s_105_env,
+                    break_glass_envelope=bg_env, state_out_path=prom_state, now=self.now,
+                )[0],
+                0,
+            )
 
 
 if __name__ == "__main__":

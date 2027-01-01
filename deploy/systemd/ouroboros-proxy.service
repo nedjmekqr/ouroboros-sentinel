@@ -19,7 +19,9 @@ ExecStart=/opt/ouroboros/current/bin/sentinel-proxy \
   --revocations /var/lib/ouroboros/trust/revocations.json \
   --enterprise-key /var/lib/ouroboros/trust/enterprise-iak.jwk.json \
   --enterprise-approval /var/lib/ouroboros/trust/enterprise-approval.dsse.json \
-  --revocation-state /var/lib/ouroboros/state/revocation-hwm.json
+  --revocation-state /var/lib/ouroboros/state/revocation-hwm.json \
+  --quarantine-state /var/lib/ouroboros/state/quarantine-state.json \
+  --pin-target /srv/mcp/default
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes

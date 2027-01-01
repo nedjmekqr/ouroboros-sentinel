@@ -15,10 +15,13 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.2
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.3
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/seccomp-mcp-strict.json
         capabilities:
           drop: ["ALL"]
       command:
@@ -37,7 +40,7 @@ spec:
         - --revocation-state
         - /state/revocation-hwm.json
         - --expected-artifact-sha256
-        - REPLACE_WITH_VERIFIED_OCI_DIGEST_HEX
+        - e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         - --sealed
       volumeMounts:
         - name: trust-material
@@ -50,10 +53,13 @@ spec:
           mountPath: /state
   containers:
     - name: ouroboros-proxy
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.2
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.3
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/seccomp-mcp-strict.json
         capabilities:
           drop: ["ALL"]
       command:
@@ -63,7 +69,7 @@ spec:
         - --upstream
         - unix:///run/mcp/backend.sock
         - --lock
-        - /etc/ouroboros/mcp-lock.json
+        - /trust/mcp-lock.json
         - --sealed
         - --require-dsse
         - /trust/passport.dsse.json
@@ -77,6 +83,10 @@ spec:
         - /trust/enterprise-approval.dsse.json
         - --revocation-state
         - /state/revocation-hwm.json
+        - --quarantine-state
+        - /state/quarantine-state.json
+        - --pin-target
+        - oci_image:registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
       ports:
         - containerPort: 8787
       volumeMounts:
@@ -91,7 +101,8 @@ spec:
         - name: mcp-uds
           mountPath: /run/mcp
     - name: mcp-server
-      image: registry.local/mcp/server@sha256:REPLACE_WITH_VERIFIED_DIGEST
+      # Replace digest with your verified OCI image digest matching --pin-target above
+      image: registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

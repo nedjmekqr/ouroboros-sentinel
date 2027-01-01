@@ -3,7 +3,7 @@
   "name": "io.github.nedjmekqr/ouroboros-sentinel",
   "title": "Ouroboros Sentinel",
   "description": "Layer-1 MCP Security Oracle: 17 Python/TS checks, 10 tools, DSSE/ES256 Trust Passports & Rug-Pull Firewall.",
-  "version": "3.12.2",
+  "version": "3.12.3",
   "websiteUrl": "https://ouroboros-sentinel.dev",
   "repository": {
     "url": "https://github.com/nedjmekqr/ouroboros-sentinel",

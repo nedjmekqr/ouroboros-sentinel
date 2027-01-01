@@ -1,24 +1,26 @@
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/src \
+    PYTHONNOUSERSITE=1 \
+    PYTHONSAFEPATH=1 \
     OUROBOROS_EDGE_URL=https://ouroboros-sentinel.dev
 
 LABEL org.opencontainers.image.title="ouroboros-sentinel" \
-      org.opencontainers.image.version="3.12.2" \
+      org.opencontainers.image.version="3.12.3" \
       org.opencontainers.image.licenses="MIT"
 
 RUN groupadd --gid 10040 ouroboros \
     && useradd --uid 10040 --gid ouroboros --shell /usr/sbin/nologin --create-home ouroboros \
     && mkdir -p /app /var/lib/ouroboros/state /run/mcp \
-    && chown -R ouroboros:ouroboros /app /var/lib/ouroboros /run/mcp
+    && chown -R ouroboros:ouroboros /var/lib/ouroboros /run/mcp
 
 WORKDIR /app
-COPY --chown=ouroboros:ouroboros pyproject.toml README.md LICENSE ./
-COPY --chown=ouroboros:ouroboros src ./src
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
 
-RUN pip install --no-cache-dir --no-deps --no-build-isolation .
+RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
+    && chmod -R a+rX,go-w /app
 
 USER 10040:10040
 

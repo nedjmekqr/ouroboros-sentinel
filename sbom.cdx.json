@@ -4,13 +4,19 @@
   "serialNumber": "urn:uuid:5e1d8c20-9a4e-4b3a-8c2f-311200000001",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T19:30:00Z",
+    "timestamp": "2027-01-01T23:00:00Z",
+    "properties": [
+      {
+        "name": "ouroboros:pypi:required_runtime_dependencies",
+        "value": "0"
+      }
+    ],
     "component": {
       "type": "application",
       "name": "ouroboros-sentinel",
-      "version": "3.12.2",
-      "purl": "pkg:pypi/ouroboros-sentinel@3.12.2",
-      "description": "Zero-dependency official Ouroboros Sentinel MCP thin client, local stdio Rug-Pull Firewall (sentinel-proxy), air-gapped DSSE/ES256 verifier, and SARIF 2.1.0 GitHub Action.",
+      "version": "3.12.3",
+      "purl": "pkg:pypi/ouroboros-sentinel@3.12.3",
+      "description": "Zero-dependency official Ouroboros Sentinel MCP thin client, local stdio/HTTP Rug-Pull Firewall (sentinel-proxy), OS-SEALED-01 air-gapped DSSE/ES256 verifier, and SARIF 2.1.0 GitHub Action.",
       "licenses": [
         {
           "license": {
@@ -34,10 +40,40 @@
       ]
     }
   },
-  "components": [],
+  "components": [
+    {
+      "type": "platform",
+      "bom-ref": "runtime:cpython-stdlib@3.12",
+      "name": "python-stdlib",
+      "version": "3.12",
+      "description": "CPython >=3.10 standard library runtime (json, hashlib, http.client, socketserver, subprocess, urllib, ast); zero required third-party PyPI packages."
+    },
+    {
+      "type": "container",
+      "scope": "optional",
+      "bom-ref": "oci:python@3.12-slim",
+      "name": "docker.io/library/python",
+      "version": "3.12-slim",
+      "purl": "pkg:oci/python@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76?repository_url=docker.io/library/python&tag=3.12-slim",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "scope": "optional",
+      "bom-ref": "pkg:pypi/cryptography",
+      "name": "cryptography",
+      "purl": "pkg:pypi/cryptography",
+      "description": "Optional OpenSSL ECDSA P-256 verifier accelerator; pure-stdlib NIST P-256 verifier runs when absent."
+    }
+  ],
   "dependencies": [
     {
-      "ref": "pkg:pypi/ouroboros-sentinel@3.12.2",
+      "ref": "pkg:pypi/ouroboros-sentinel@3.12.3",
       "dependsOn": []
     }
   ]

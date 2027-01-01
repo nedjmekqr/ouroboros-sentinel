@@ -8,9 +8,12 @@ Private repositories and local files require explicit `--allow-edge-upload` cons
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -271,6 +274,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pv.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="sealed-72h")
         pv.add_argument("--allow-degraded", action="store_true")
         pv.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
+        pv.add_argument("--monotonic-state-cmd", default=None)
         pargs = p.parse_args(raw_argv[1:])
         if pargs.action == "export":
             priv_jwk = verifier.loads_strict(Path(pargs.priv_jwk).read_text(encoding="utf-8"))
@@ -294,6 +298,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             allow_degraded=pargs.allow_degraded,
             exit_profile=pargs.exit_profile,
             init_revocation_state=pargs.init_revocation_state,
+            monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
         )
         print(msg)
         return code
@@ -308,6 +313,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--break-glass", default=None)
         p.add_argument("--state-out", default=None)
         p.add_argument("--init-promotion", action="store_true")
+        p.add_argument("--monotonic-state-cmd", default=None)
+        p.add_argument("--slots-dir", default=None)
+        p.add_argument("--active-link", default=None)
+        p.add_argument("--healthcheck-cmd", default=None)
         pargs = p.parse_args(raw_argv[1:])
         cand = verifier.loads_strict(Path(pargs.candidate).read_text(encoding="utf-8"))
         cur = verifier.loads_strict(Path(pargs.current).read_text(encoding="utf-8")) if pargs.current and Path(pargs.current).exists() else None
@@ -323,6 +332,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             break_glass_envelope=bg,
             state_out_path=Path(pargs.state_out) if pargs.state_out else None,
             init_promotion=pargs.init_promotion,
+            monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
+            slots_dir=Path(pargs.slots_dir) if pargs.slots_dir else None,
+            active_link=Path(pargs.active_link) if pargs.active_link else None,
+            healthcheck_cmd=shlex.split(pargs.healthcheck_cmd) if pargs.healthcheck_cmd else None,
         )
         print(msg)
         return code
@@ -333,16 +346,67 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = argparse.ArgumentParser(prog="ouroboros-sentinel export-github-allowlist")
         p.add_argument("--passport", action="append", required=True, help="Verified DSSE passport JSON path (repeatable)")
         p.add_argument("--jwks", required=True, help="Local JWKS JSON path")
-        p.add_argument("--revocations", default=None, help="Optional local revocations.json path")
+        p.add_argument("--revocations", default=None, help="Local revocations.json path (required in sealed mode)")
+        p.add_argument("--enterprise-key", default=None, help="Enterprise IAK JWK/JWKS JSON path (required in sealed mode)")
+        p.add_argument("--enterprise-approval", action="append", default=[], help="Enterprise approval DSSE JSON path (repeatable)")
+        p.add_argument("--revocation-state", default=None, help="Persistent revocation HWM JSON path (required in sealed mode)")
+        p.add_argument("--init-revocation-state", action="store_true")
+        p.add_argument("--monotonic-state-cmd", default=None)
+        p.add_argument("--rules-manifest", default=None)
+        p.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (default)")
+        p.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
+        p.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="sealed-72h")
+        p.add_argument("--allow-degraded", action="store_true")
+        p.add_argument("--allow-missing-revocations", action="store_true")
         p.add_argument("--out", default=None, help="Optional output file path")
         pargs = p.parse_args(raw_argv[1:])
+
+        eff_profile = "sealed" if pargs.sealed else pargs.exit_profile
+        eff_freshness = "sealed-72h" if eff_profile == "sealed" else pargs.freshness_policy
         jwks = verifier.loads_strict(Path(pargs.jwks).read_text(encoding="utf-8"))
         revs = verifier.loads_strict(Path(pargs.revocations).read_text(encoding="utf-8")) if pargs.revocations else None
+        ent_raw = verifier.loads_strict(Path(pargs.enterprise_key).read_text(encoding="utf-8")) if pargs.enterprise_key else None
+        ent_jwks = ({"keys": [ent_raw]} if (isinstance(ent_raw, dict) and "keys" not in ent_raw) else ent_raw)
+        rules_manifest = verifier.loads_strict(Path(pargs.rules_manifest).read_text(encoding="utf-8")) if pargs.rules_manifest else None
+        approvals = [verifier.loads_strict(Path(ap).read_text(encoding="utf-8")) for ap in pargs.enterprise_approval]
+        approvals_by_pae: dict[str, dict[str, Any]] = {}
+        for ap_obj in approvals:
+            try:
+                ap_stmt = verifier.loads_strict(base64.b64decode(ap_obj["payload"], validate=True).decode("utf-8"))
+                ap_subjs = ap_stmt.get("subject") or []
+                ap_sha = str(((ap_subjs[0] or {}).get("digest") or {}).get("sha256") or "").strip().lower().removeprefix("0x")
+                if ap_sha:
+                    approvals_by_pae[ap_sha] = ap_obj
+            except Exception:
+                pass
+
         entries = []
-        for pp in pargs.passport:
+        for idx, pp in enumerate(pargs.passport):
             bundle = verifier.loads_strict(Path(pp).read_text(encoding="utf-8"))
+            ent_app = None
+            if approvals:
+                try:
+                    pae_bytes = verifier.dsse_pae(str(bundle["payloadType"]), base64.b64decode(bundle["payload"], validate=True))
+                    pae_sha = hashlib.sha256(pae_bytes).hexdigest()
+                    ent_app = approvals_by_pae.get(pae_sha)
+                except Exception:
+                    ent_app = None
+                if ent_app is None and idx < len(approvals):
+                    ent_app = approvals[idx]
             code, msg, stmt = verifier.verify_bundle(
-                bundle, jwks, revs, allow_missing_revocations=(revs is None), exit_profile="sealed"
+                bundle,
+                jwks,
+                revs,
+                allow_missing_revocations=(False if eff_profile == "sealed" else (revs is None or pargs.allow_missing_revocations)),
+                enterprise_jwks=ent_jwks,
+                enterprise_approval=ent_app,
+                revocation_state_path=Path(pargs.revocation_state) if pargs.revocation_state else None,
+                init_revocation_state=pargs.init_revocation_state,
+                freshness_policy=eff_freshness,
+                allow_degraded=pargs.allow_degraded,
+                exit_profile=eff_profile,
+                rules_manifest=rules_manifest,
+                monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
             )
             if code != 0 or not stmt:
                 sys.stderr.write(f"Rejected {pp}: {msg}\n")
@@ -358,7 +422,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "ouroborosTreeSha256": dig.get("ouroboros_tree_v1"),
                 "expiresAt": pred.get("expires_at"),
             })
-        out_txt = json.dumps({"schema": "ouroboros.github-mcp-allowlist.v1", "allowedMcpServers": entries}, indent=2) + "\n"
+        out_txt = json.dumps(
+            {
+                "schema": "ouroboros.github-mcp-allowlist.v1",
+                "assuranceProfile": "OS-SEALED-01" if eff_profile == "sealed" else "vendor-only-non-sealed",
+                "allowedMcpServers": entries,
+            },
+            indent=2,
+        ) + "\n"
         if pargs.out:
             Path(pargs.out).write_text(out_txt, encoding="utf-8")
         else:
