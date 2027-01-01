@@ -161,7 +161,7 @@ def verify_revocations_manifest(
     force_stdlib: bool = False,
 ) -> tuple[bool, str]:
     """Verify the ES256 signature and SHA-256 digest of revocations.json."""
-    if not isinstance(revocations, dict) or revocations.get("schema") != "ouroboros.revocations.v1":
+    if not isinstance(revocations, dict) or revocations.get("schema") not in ("ouroboros.revocations.v1", "ouroboros.revocations.v2"):
         return False, "SIGNATURE_INVALID: invalid revocations.json schema"
     entries = revocations.get("entries")
     if not isinstance(entries, list):
