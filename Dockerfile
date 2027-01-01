@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OUROBOROS_EDGE_URL=https://ouroboros-sentinel.dev
 
 LABEL org.opencontainers.image.title="ouroboros-sentinel" \
-      org.opencontainers.image.version="3.12.1" \
+      org.opencontainers.image.version="3.12.2" \
       org.opencontainers.image.licenses="MIT"
 
 RUN groupadd --gid 10040 ouroboros \

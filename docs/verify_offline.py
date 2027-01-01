@@ -27,6 +27,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -86,18 +87,38 @@ def _point_mul(k: int, pt: tuple[int, int]) -> tuple[int, int] | None:
     return res
 
 
+def _decode_jwk_coord(val: Any) -> int | None:
+    if not isinstance(val, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", val):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(val + "=")
+    except Exception:
+        return None
+    return int.from_bytes(raw, "big") if len(raw) == 32 else None
+
+
+def _valid_p256_jwk(jwk: Any) -> bool:
+    if not (isinstance(jwk, dict) and jwk.get("kty") == "EC" and jwk.get("crv") == "P-256"):
+        return False
+    if jwk.get("use") not in (None, "", "sig") or jwk.get("alg") not in (None, "", "ES256"):
+        return False
+    qx = _decode_jwk_coord(jwk.get("x"))
+    qy = _decode_jwk_coord(jwk.get("y"))
+    if qx is None or qy is None or not (0 <= qx < _P and 0 <= qy < _P):
+        return False
+    return (qy * qy - (qx * qx * qx + _A * qx + _B)) % _P == 0
+
+
 def _verify_es256_stdlib(message: bytes, raw_sig_64: bytes, jwk: dict[str, Any]) -> bool:
-    if len(raw_sig_64) != 64:
+    if len(raw_sig_64) != 64 or not _valid_p256_jwk(jwk):
         return False
     r = int.from_bytes(raw_sig_64[:32], "big")
     s = int.from_bytes(raw_sig_64[32:], "big")
     if not (1 <= r < _N and 1 <= s < _N):
         return False
-    qx = int.from_bytes(_b64u_decode(jwk["x"]), "big")
-    qy = int.from_bytes(_b64u_decode(jwk["y"]), "big")
-    if not (0 <= qx < _P and 0 <= qy < _P):
-        return False
-    if (qy * qy - (qx * qx * qx + _A * qx + _B)) % _P != 0:
+    qx = _decode_jwk_coord(jwk["x"])
+    qy = _decode_jwk_coord(jwk["y"])
+    if qx is None or qy is None:
         return False
     z = int.from_bytes(hashlib.sha256(message).digest(), "big")
     w = pow(s, -1, _N)
@@ -110,12 +131,16 @@ def _verify_es256_stdlib(message: bytes, raw_sig_64: bytes, jwk: dict[str, Any])
 
 
 def _verify_es256_cryptography(message: bytes, raw_sig_64: bytes, jwk: dict[str, Any]) -> bool:
-    if len(raw_sig_64) != 64:
+    if len(raw_sig_64) != 64 or not _valid_p256_jwk(jwk):
         return False
     r = int.from_bytes(raw_sig_64[:32], "big")
     s = int.from_bytes(raw_sig_64[32:], "big")
-    qx = int.from_bytes(_b64u_decode(jwk["x"]), "big")
-    qy = int.from_bytes(_b64u_decode(jwk["y"]), "big")
+    if not (1 <= r < _N and 1 <= s < _N):
+        return False
+    qx = _decode_jwk_coord(jwk["x"])
+    qy = _decode_jwk_coord(jwk["y"])
+    if qx is None or qy is None:
+        return False
     pub = _crypto_ec.EllipticCurvePublicNumbers(qx, qy, _crypto_ec.SECP256R1()).public_key()
     der = _crypto_utils.encode_dss_signature(r, s)
     try:
@@ -193,6 +218,56 @@ def verify_revocations_manifest(
     signed_msg = f"revocations:{gen_at}:{expected_sha}".encode("utf-8")
     if not verify_es256(signed_msg, raw_sig, jwk, force_stdlib=force_stdlib):
         return False, "SIGNATURE_INVALID: revocations.json ES256 signature verification failed"
+
+    _v1_sunset_utc = 1798761600  # 2027-01-01T00:00:00Z
+    v2_fields_present = any(
+        revocations.get(k) is not None
+        for k in ("sequence", "snapshot_digest", "snapshot_signature_b64u", "revoked_kids", "valid_until")
+    )
+    has_seq = "sequence" in revocations and revocations.get("sequence") is not None
+    must_verify_v2 = (
+        revocations.get("schema") == "ouroboros.revocations.v2"
+        or gen_at >= _v1_sunset_utc
+        or v2_fields_present
+    )
+    if must_verify_v2:
+        if not has_seq or isinstance(revocations.get("sequence"), bool) or not isinstance(revocations.get("sequence"), int) or int(revocations["sequence"]) < 1:
+            return False, "REVOCATION_ROLLBACK: revocations.json missing valid monotonic sequence"
+        if isinstance(revocations.get("valid_until"), bool) or not isinstance(revocations.get("valid_until"), int):
+            return False, "REVOCATION_ROLLBACK: revocations.json missing integer valid_until"
+        if not isinstance(revocations.get("revoked_kids"), list):
+            return False, "REVOCATION_ROLLBACK: revocations.json missing revoked_kids list"
+        min_ver = str(revocations.get("minimum_client_version") or "0.0.0")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", min_ver):
+            return False, "SIGNATURE_INVALID: invalid minimum_client_version"
+        core = {
+            "schema": revocations.get("schema"),
+            "sequence": revocations.get("sequence"),
+            "previous_snapshot_digest": revocations.get("previous_snapshot_digest"),
+            "generated_at": revocations.get("generated_at"),
+            "valid_until": revocations.get("valid_until"),
+            "minimum_client_version": revocations.get("minimum_client_version"),
+            "revoked_kids": revocations.get("revoked_kids") or [],
+            "revocation_count": revocations.get("revocation_count"),
+            "revocations_sha256": revocations.get("revocations_sha256"),
+        }
+        exp_snap_sha = "0x" + hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if revocations.get("snapshot_digest") != exp_snap_sha:
+            return False, "SIGNATURE_INVALID: revocations.json snapshot_digest mismatch"
+        snap_sig_b64u = revocations.get("snapshot_signature_b64u")
+        if not isinstance(snap_sig_b64u, str) or not snap_sig_b64u:
+            return False, "SIGNATURE_INVALID: revocations.json missing snapshot_signature_b64u"
+        try:
+            snap_raw_sig = _b64u_decode(snap_sig_b64u)
+        except Exception:
+            return False, "SIGNATURE_INVALID: malformed snapshot_signature_b64u"
+        prev_d_raw = revocations.get("previous_snapshot_digest")
+        if prev_d_raw is not None and (not isinstance(prev_d_raw, str) or not re.fullmatch(r"0x[0-9a-f]{64}", prev_d_raw)):
+            return False, "SIGNATURE_INVALID: invalid previous_snapshot_digest"
+        prev_d = prev_d_raw if prev_d_raw is not None else "genesis"
+        v2_msg = f"revocations.v2:{revocations['sequence']}:{prev_d}:{gen_at}:{min_ver}:{exp_snap_sha}".encode("utf-8")
+        if not verify_es256(v2_msg, snap_raw_sig, jwk, force_stdlib=force_stdlib):
+            return False, "SIGNATURE_INVALID: revocations.json v2 monotonic signature failed"
     return True, "OK"
 
 
@@ -205,8 +280,12 @@ def _reject_dup_keys(pairs):
     return out
 
 
+def _reject_non_finite(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val!r}")
+
+
 def _loads_strict(raw: str):
-    return json.loads(raw, object_pairs_hook=_reject_dup_keys)
+    return json.loads(raw, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_non_finite)
 
 
 def verify_bundle(
@@ -241,6 +320,7 @@ def verify_bundle(
 
     pae = dsse_pae(payload_type, payload_bytes)
     sig_ok = False
+    v_kid: str | None = None
     for entry in sigs:
         kid = entry.get("keyid")
         jwk = keys_by_kid.get(kid)
@@ -252,6 +332,7 @@ def verify_bundle(
             continue
         if verify_es256(pae, raw_sig, jwk, force_stdlib=force_stdlib):
             sig_ok = True
+            v_kid = str(kid) if kid else None
             break
 
     if not sig_ok:
@@ -264,6 +345,10 @@ def verify_bundle(
         rev_ok, rev_err = verify_revocations_manifest(revocations, jwks, force_stdlib=force_stdlib)
         if not rev_ok:
             return (2, rev_err, None)
+        if v_kid:
+            for rk in revocations.get("revoked_kids") or []:
+                if isinstance(rk, dict) and rk.get("kid") == v_kid:
+                    return (4, f"REVOKED: signing key '{v_kid}' is revoked", statement)
         if max_revocation_age_hours is not None and max_revocation_age_hours > 0:
             age_sec = now_ts - float(revocations["generated_at"])
             if age_sec > float(max_revocation_age_hours) * 3600.0:
@@ -276,8 +361,8 @@ def verify_bundle(
 
     predicate = statement.get("predicate") or {}
     expires_at = predicate.get("expires_at")
-    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
-        return (3, "EXPIRED: attestation missing required expires_at timestamp", statement)
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not math.isfinite(float(expires_at)):
+        return (3, "EXPIRED: attestation missing required finite expires_at timestamp", statement)
     if now_ts > float(expires_at):
         return (3, f"EXPIRED: attestation expired at {expires_at} (now={int(now_ts)})", statement)
 

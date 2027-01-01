@@ -15,7 +15,7 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.1
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.2
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -50,7 +50,7 @@ spec:
           mountPath: /state
   containers:
     - name: ouroboros-proxy
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.1
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.2
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -95,6 +95,9 @@ spec:
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/seccomp-mcp-strict.json
         capabilities:
           drop: ["ALL"]
       volumeMounts:

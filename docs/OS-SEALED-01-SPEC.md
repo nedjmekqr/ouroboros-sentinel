@@ -2,7 +2,7 @@
 
 **Document ID:** `OS-SEALED-01`  
 **Revision:** `1.1` (1 January 2027)  
-**Target Implementations:** Ouroboros Sentinel Edge Oracle `v9.10.0+` & Public Client `v3.12.1+`  
+**Target Implementations:** Ouroboros Sentinel Edge Oracle `v9.10.0+` & Public Client `v3.12.2+`  
 **License:** MIT (Client / Offline Verifier / Runtime Proxy / Profiles)
 
 ---

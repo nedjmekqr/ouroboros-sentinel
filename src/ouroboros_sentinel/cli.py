@@ -398,7 +398,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.mcp:
         from .mcp_server import main as mcp_main
-        return mcp_main()
+        mcp_main()
+        return 0
 
     if args.audit:
         return run_audit(

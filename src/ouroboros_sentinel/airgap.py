@@ -288,6 +288,8 @@ def verify_airgap_bundle(
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}"
 
+    if exit_profile == "sealed" and ent_jwks is None:
+        return 23, "ENTERPRISE_APPROVAL_REQUIRED: sealed air-gap verification requires --enterprise-key"
     manifest_trust = ent_jwks if ent_jwks is not None else jwks
     ok, err, m_stmt, _, _, m_kid, _ = verifier.verify_dsse_envelope(manifest_dsse, manifest_trust)
     if not ok or m_stmt is None:
@@ -328,6 +330,9 @@ def verify_airgap_bundle(
         )
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}"
+
+    if exit_profile == "sealed" and ent_approval is None:
+        return 23, "ENTERPRISE_APPROVAL_REQUIRED: sealed air-gap bundle missing enterprise-approval.dsse.json"
 
     if m_kid:
         for rk in revocations.get("revoked_kids") or []:
@@ -371,6 +376,7 @@ def _verify_multi_sig_dsse(
     jwks: dict[str, Any],
     *,
     min_distinct_kids: int = 2,
+    revoked_kids: set[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if not isinstance(envelope, dict) or not isinstance(jwks, dict):
         return False, "malformed DSSE or JWKS", None
@@ -387,12 +393,20 @@ def _verify_multi_sig_dsse(
         return False, f"invalid DSSE payload: {exc}", None
     pae = verifier.dsse_pae(pt, pbytes)
     valid_kids: set[str] = set()
+    valid_coords: set[tuple[int, int]] = set()
+    revoked = revoked_kids or set()
     for entry in sigs:
         if not isinstance(entry, dict):
             continue
         kid = str(entry.get("keyid") or "")
+        if not kid or kid in revoked:
+            continue
         jwk = keys_by_kid.get(kid)
-        if not jwk:
+        if not jwk or not verifier._valid_p256_jwk(jwk):
+            continue
+        qx = verifier._decode_jwk_coord(jwk.get("x"))
+        qy = verifier._decode_jwk_coord(jwk.get("y"))
+        if qx is None or qy is None:
             continue
         try:
             raw_sig = base64.b64decode(entry["sig"], validate=True)
@@ -400,8 +414,9 @@ def _verify_multi_sig_dsse(
             continue
         if verifier.verify_es256(pae, raw_sig, jwk):
             valid_kids.add(kid)
-    if len(valid_kids) < min_distinct_kids:
-        return False, f"requires {min_distinct_kids} distinct valid keyid signatures (got {len(valid_kids)})", None
+            valid_coords.add((qx, qy))
+    if len(valid_kids) < min_distinct_kids or len(valid_coords) < min_distinct_kids:
+        return False, f"requires {min_distinct_kids} distinct cryptographic key signatures (got {len(valid_coords)} keys / {len(valid_kids)} kids)", None
     return True, "OK", stmt
 
 
@@ -448,16 +463,31 @@ def verify_promotion_transition(
             return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: missing {k}"
 
     if cur is not None:
-        c_prom = int(cand["promotion_sequence"])
-        o_prom = int(cur["promotion_sequence"])
-        c_rel = int(cand["release_sequence"])
-        o_rel = int(cur["release_sequence"])
-        o_min_rel = int(cur["minimum_permitted_release_sequence"])
-        c_app = int(cand["approval_sequence"])
-        o_app = int(cur["approval_sequence"])
-        c_rev = int(cand["last_revocation_sequence"])
-        o_rev = int(cur["last_revocation_sequence"])
-        used_bg_ids = set(str(x) for x in (cur.get("used_break_glass_ids") or []) if str(x).strip())
+        int_fields = (
+            ("promotion_sequence", cand.get("promotion_sequence"), cur.get("promotion_sequence")),
+            ("release_sequence", cand.get("release_sequence"), cur.get("release_sequence")),
+            ("minimum_permitted_release_sequence", cand.get("minimum_permitted_release_sequence"), cur.get("minimum_permitted_release_sequence")),
+            ("approval_sequence", cand.get("approval_sequence"), cur.get("approval_sequence")),
+            ("last_revocation_sequence", cand.get("last_revocation_sequence"), cur.get("last_revocation_sequence")),
+        )
+        for fname, cv, ov in int_fields:
+            if type(cv) is not int or type(ov) is not int:
+                return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: {fname} must be a strict integer"
+
+        c_prom = cand["promotion_sequence"]
+        o_prom = cur["promotion_sequence"]
+        c_rel = cand["release_sequence"]
+        o_rel = cur["release_sequence"]
+        c_min_rel = cand["minimum_permitted_release_sequence"]
+        o_min_rel = cur["minimum_permitted_release_sequence"]
+        c_app = cand["approval_sequence"]
+        o_app = cur["approval_sequence"]
+        c_rev = cand["last_revocation_sequence"]
+        o_rev = cur["last_revocation_sequence"]
+        used_bg_ids = {str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()}
+        cur_bg = cur.get("break_glass")
+        if isinstance(cur_bg, dict) and cur_bg.get("used") and cur_bg.get("authorization_id"):
+            used_bg_ids.add(str(cur_bg["authorization_id"]).strip())
 
         bg = cand.get("break_glass") or {}
         is_break_glass = bool(isinstance(bg, dict) and bg.get("used"))
@@ -468,7 +498,12 @@ def verify_promotion_transition(
             return 15, f"ANTI_ROLLBACK_VIOLATION: approval_sequence {c_app} <= {o_app}"
         if c_rev < o_rev:
             return 15, f"ANTI_ROLLBACK_VIOLATION: last_revocation_sequence {c_rev} < {o_rev}"
+        if not is_break_glass and c_min_rel < o_min_rel:
+            return 15, f"ANTI_ROLLBACK_VIOLATION: minimum_permitted_release_sequence {c_min_rel} < {o_min_rel}"
+        if is_break_glass and c_min_rel < min(o_min_rel, c_rel):
+            return 25, f"RECOVERY_AUTH_INVALID: minimum_permitted_release_sequence {c_min_rel} < {min(o_min_rel, c_rel)}"
 
+        expected_used = set(used_bg_ids)
         if c_rel < o_min_rel or c_rel < o_rel:
             if not is_break_glass:
                 return 15, f"ANTI_ROLLBACK_VIOLATION: release_sequence {c_rel} < HWM {max(o_rel, o_min_rel)}"
@@ -483,19 +518,32 @@ def verify_promotion_transition(
             auth_id = str(bg_pred.get("authorization_id") or "").strip()
             if not auth_id or auth_id in used_bg_ids:
                 return 25, f"RECOVERY_AUTH_INVALID: missing or replayed authorization_id {auth_id!r}"
+            cand_bg_auth = str(bg.get("authorization_id") or "").strip() if isinstance(bg, dict) else ""
+            if cand_bg_auth and cand_bg_auth != auth_id:
+                return 25, f"RECOVERY_AUTH_INVALID: candidate break_glass.authorization_id mismatch ({cand_bg_auth!r} != {auth_id!r})"
             bg_na = bg_pred.get("not_after")
             if isinstance(bg_na, bool) or not isinstance(bg_na, (int, float)) or now_ts > float(bg_na):
                 return 25, "RECOVERY_AUTH_INVALID: break-glass authorization expired or missing not_after"
             custodians = bg_pred.get("custodians") or []
             t_prom = bg_pred.get("target_promotion_sequence")
+            t_rel = bg_pred.get("target_release_sequence")
             if (
                 len({str(c) for c in custodians if str(c).strip()}) < 2
-                or int(bg_pred.get("target_release_sequence") or 0) != c_rel
-                or isinstance(t_prom, bool)
-                or not isinstance(t_prom, int)
+                or type(t_rel) is not int
+                or t_rel != c_rel
+                or type(t_prom) is not int
                 or t_prom != c_prom
             ):
                 return 25, "RECOVERY_AUTH_INVALID: break-glass requires 2 custodians and exact target sequences"
+            expected_used.add(auth_id)
+
+        if used_bg_ids or "used_break_glass_ids" in cand:
+            cand_used_raw = cand.get("used_break_glass_ids")
+            if not isinstance(cand_used_raw, list):
+                return 25, "RECOVERY_AUTH_INVALID: candidate must preserve used_break_glass_ids list"
+            cand_used = {str(x).strip() for x in cand_used_raw if str(x).strip()}
+            if not used_bg_ids.issubset(cand_used):
+                return 25, "RECOVERY_AUTH_INVALID: candidate dropped historical used_break_glass_ids"
 
     if state_out_path is not None:
         try:

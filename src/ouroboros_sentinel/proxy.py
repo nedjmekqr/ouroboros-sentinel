@@ -48,7 +48,7 @@ from . import verifier
 LOCK_SCHEMA_V1 = "ouroboros-mcp-lock/v1"
 LOCK_SCHEMA_V2 = "ouroboros-mcp-lock/v2"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_OCI_DIGEST_RE = re.compile(r"@sha256:([0-9a-f]{64})\b")
+_OCI_DIGEST_RE = re.compile(r"^[^\s@]+@sha256:([0-9a-f]{64})$")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024
 _FLOATING_RUNNERS = frozenset({"npx", "uvx", "pipx", "bunx", "pnpx", "dlx"})
@@ -225,8 +225,13 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
                 if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
                     raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {cand}", sealed_code=14)
                 rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
+                if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
                 link_tgt = unicodedata.normalize("NFC", os.readlink(cand).replace("\\", "/"))
-                records.append(f"{rel}\x00L\x000000\x00{len(link_tgt)}\x00{hashlib.sha256(link_tgt.encode('utf-8')).hexdigest()}")
+                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                lbytes = link_tgt.encode("utf-8")
+                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -249,8 +254,13 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
                     raise LockfileIntegrityError(f"Escaping file symlink rejected: {fp} ({exc})", sealed_code=14) from exc
                 if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
                     raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
+                if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
                 link_tgt = unicodedata.normalize("NFC", os.readlink(fp).replace("\\", "/"))
-                records.append(f"{rel}\x00L\x000000\x00{len(link_tgt)}\x00{hashlib.sha256(link_tgt.encode('utf-8')).hexdigest()}")
+                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                lbytes = link_tgt.encode("utf-8")
+                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
                 continue
             if not stat.S_ISREG(st.st_mode):
                 raise LockfileIntegrityError(f"Non-regular file (FIFO/device/socket) rejected in tree: {fp}", sealed_code=14)
@@ -272,7 +282,7 @@ def compute_python_dist_digest(pkg_name: str) -> str:
         raise LockfileIntegrityError(f"Python distribution '{pkg_name}' has no RECORD files", sealed_code=14)
     lines: List[str] = []
     for f in files:
-        full = Path(dist.locate_file(f))
+        full = Path(str(dist.locate_file(f)))
         if not full.is_file():
             continue
         rel = unicodedata.normalize("NFC", str(f).replace("\\", "/"))
@@ -290,6 +300,15 @@ def _extract_oci_image_arg(command: List[str]) -> str:
         "-u", "--user", "-w", "--workdir", "--name", "--network", "--net",
         "--entrypoint", "--security-opt", "--cap-add", "--cap-drop", "--label", "-l",
         "--cpus", "-m", "--memory", "--pids-limit", "--platform", "--userns",
+        "-h", "--hostname", "--cidfile", "--cgroupns", "--device", "--dns",
+        "--domainname", "--gpus", "--ip", "--ip6", "--ipc", "--isolation",
+        "--log-driver", "--log-opt", "--mac-address", "--pid", "--pull",
+        "--restart", "--runtime", "--shm-size", "--stop-signal", "--stop-timeout",
+        "--sysctl", "--tmpfs", "--ulimit", "--uts", "--volumes-from",
+    }
+    bool_flags = {
+        "--rm", "-i", "--interactive", "-t", "--tty", "-d", "--detach",
+        "-it", "-ti", "--init", "--privileged", "--read-only", "--sig-proxy",
     }
     i = 1
     if i < len(command) and command[i] in ("run", "container"):
@@ -304,8 +323,10 @@ def _extract_oci_image_arg(command: List[str]) -> str:
             i += 2
             continue
         if tok.startswith("-"):
-            i += 1
-            continue
+            if "=" in tok or tok in bool_flags:
+                i += 1
+                continue
+            return ""
         return tok
     return ""
 
@@ -732,6 +753,10 @@ class SentinelFirewallState:
                 if not name:
                     continue
 
+                if not self.update_lock and name in self.blocked_tools:
+                    events.append({"tool": name, "reason": self.blocked_tools[name]})
+                    continue
+
                 poison = detect_tool_poisoning(tool)
                 if poison is not None:
                     reason = f"MCP-POISON detected ('{poison}')"
@@ -748,7 +773,6 @@ class SentinelFirewallState:
                         self.fatal_exit_code = 17
                         events.append({"tool": name, "reason": reason})
                         continue
-                    self.blocked_tools.pop(name, None)
                     allowed.append(tool)
                 else:
                     if bootstrap_pin or self.allow_new_tools:
@@ -873,8 +897,6 @@ class SentinelFirewallState:
         if matched_reason:
             self.fatal_exit_code = 17
             msg = dict(msg)
-            new_res = dict(result)
-            new_res.pop("structuredContent", None)
             if isinstance(content, list) and extra_hit and all(
                 not (isinstance(c, dict) and "[QUARANTINED BY OUROBOROS" in str(c.get("text", "")))
                 for c in new_content
@@ -883,9 +905,7 @@ class SentinelFirewallState:
                     "type": "text",
                     "text": f"[QUARANTINED BY OUROBOROS SENTINEL RUNTIME FIREWALL: {extra_hit} detected and neutralized in downstream tool output.]",
                 }]
-            new_res["content"] = new_content
-            new_res["isError"] = True
-            msg["result"] = new_res
+            msg["result"] = {"content": new_content, "isError": True}
         return msg, matched_reason
 
     def inspect_upstream_response(
@@ -1047,7 +1067,10 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self._socket_path = socket_path
 
     def connect(self) -> None:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            raise RuntimeError("unix:// upstream is only supported on POSIX")
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
         sock.connect(self._socket_path)
         self.sock = sock
@@ -1103,6 +1126,13 @@ def _build_http_handler(
             self.wfile.write(raw)
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Origin"):
+                self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Cross-origin browser requests (Origin header) rejected"}})
+                return
+            ctype_in = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype_in and ctype_in != "application/json":
+                self._send_json(415, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Unsupported Content-Type; application/json required"}})
+                return
             if self.headers.get("Transfer-Encoding"):
                 self._send_json(411, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Transfer-Encoding chunked unsupported; Content-Length required"}})
                 return
@@ -1298,8 +1328,18 @@ def run_http_proxy(
                 cerr.write("[OUROBOROS SEALED ERROR] DSSE passport has no subjects; cannot bind measured implementation.\n")
                 return 14
             mode = measured_impl.get("mode")
-            want_key = "ouroboros_tree_v1" if mode == "directory_tree" else ("ouroboros_pydist_v1" if mode == "python_dist" else "oci_digest")
-            want_hex = str(measured_impl.get("tree_sha256") or measured_impl.get("dist_sha256") or measured_impl.get("oci_digest") or "").lower().removeprefix("sha256:")
+            if mode == "directory_tree":
+                want_key, want_val = "ouroboros_tree_v1", str(measured_impl.get("tree_sha256") or "")
+            elif mode == "python_dist":
+                want_key, want_val = "ouroboros_pydist_v1", str(measured_impl.get("dist_sha256") or "")
+            elif mode == "single_binary":
+                want_key, want_val = "executable_sha256", str(measured_impl.get("executable_sha256") or "")
+            elif mode == "oci_image":
+                want_key, want_val = "oci_digest", str(measured_impl.get("oci_digest") or "")
+            else:
+                cerr.write(f"[OUROBOROS SEALED ERROR] Unsupported measured mode {mode!r} for passport binding.\n")
+                return 14
+            want_hex = want_val.lower().removeprefix("sha256:").removeprefix("0x")
             bound_vals = {
                 str((s.get("digest") or {}).get(want_key) or "").lower().removeprefix("sha256:").removeprefix("0x")
                 for s in subjs if isinstance(s, dict) and isinstance(s.get("digest"), dict) and want_key in s["digest"]
@@ -1323,14 +1363,15 @@ def run_http_proxy(
         return exc.sealed_code if exit_profile == "sealed" else 3
 
     if listen.startswith("unix://"):
-        if not hasattr(socket, "AF_UNIX"):
+        unix_srv_cls = getattr(socketserver, "UnixStreamServer", None)
+        if not hasattr(socket, "AF_UNIX") or unix_srv_cls is None:
             cerr.write("[OUROBOROS PROXY ERROR] unix:// sockets are only supported on POSIX.\n")
             return 18 if exit_profile == "sealed" else 2
         sock_path = Path(listen[len("unix://"):])
         sock_path.parent.mkdir(parents=True, exist_ok=True)
         sock_path.unlink(missing_ok=True)
 
-        class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        class _UnixServer(socketserver.ThreadingMixIn, unix_srv_cls):  # type: ignore[valid-type, misc]
             daemon_threads = True
 
         srv: Any = _UnixServer(str(sock_path), _build_http_handler(upstream, state, cerr, 30.0))

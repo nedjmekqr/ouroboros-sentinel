@@ -144,6 +144,13 @@ def _decode_jwk_coord(val: Any) -> int | None:
 def _valid_p256_jwk(jwk: Any) -> bool:
     if not (isinstance(jwk, dict) and jwk.get("kty") == "EC" and jwk.get("crv") == "P-256"):
         return False
+    if jwk.get("use") not in (None, "", "sig"):
+        return False
+    if jwk.get("alg") not in (None, "", "ES256"):
+        return False
+    key_ops = jwk.get("key_ops")
+    if isinstance(key_ops, list) and "verify" not in key_ops:
+        return False
     qx = _decode_jwk_coord(jwk.get("x"))
     qy = _decode_jwk_coord(jwk.get("y"))
     if qx is None or qy is None:
@@ -363,11 +370,22 @@ def verify_revocations_manifest(
     if not verify_es256(signed_msg, raw_sig, jwk, force_stdlib=force_stdlib, require_native_crypto=require_native_crypto):
         return False, "SIGNATURE_INVALID: revocations.json ES256 signature verification failed", 11
 
+    _v1_sunset_utc = 1798761600  # 2027-01-01T00:00:00Z
+    v2_fields_present = any(
+        revocations.get(k) is not None
+        for k in ("sequence", "snapshot_digest", "snapshot_signature_b64u", "revoked_kids", "valid_until")
+    )
     has_seq = "sequence" in revocations and revocations.get("sequence") is not None
-    if require_sequence and not has_seq:
-        return False, "REVOCATION_ROLLBACK: revocations.json missing monotonic sequence for --revocation-state", 15
+    must_verify_v2 = (
+        require_sequence
+        or revocations.get("schema") == "ouroboros.revocations.v2"
+        or gen_at >= _v1_sunset_utc
+        or v2_fields_present
+    )
+    if must_verify_v2 and not has_seq:
+        return False, "REVOCATION_ROLLBACK: revocations.json missing monotonic sequence for v2/2027+ enforcement", 15
 
-    if require_sequence:
+    if must_verify_v2:
         if revocations.get("schema") not in ("ouroboros.revocations.v1", "ouroboros.revocations.v2"):
             return False, "SCHEMA_OR_SERIALIZATION_INVALID: invalid revocations.json schema", 10
         if isinstance(revocations.get("valid_until"), bool) or not isinstance(revocations.get("valid_until"), int):
@@ -375,12 +393,14 @@ def verify_revocations_manifest(
         if not isinstance(revocations.get("revoked_kids"), list):
             return False, "REVOCATION_ROLLBACK: revocations.json missing revoked_kids list for v2", 15
 
-    if has_seq:
+    if must_verify_v2 or has_seq:
         seq = revocations.get("sequence")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
             return False, "SIGNATURE_INVALID: invalid revocations.json sequence", 10
-        min_ver = revocations.get("minimum_client_version") or "0.0.0"
-        if _parse_semver(CLIENT_VERSION) < _parse_semver(str(min_ver)):
+        min_ver = str(revocations.get("minimum_client_version") or "0.0.0")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", min_ver):
+            return False, "SCHEMA_OR_SERIALIZATION_INVALID: invalid revocations.json minimum_client_version", 10
+        if _parse_semver(CLIENT_VERSION) < _parse_semver(min_ver):
             return False, f"REVOCATION_ROLLBACK: client {CLIENT_VERSION} < minimum_client_version {min_ver}", 15
         exp_snap_sha = compute_revocation_snapshot_digest(revocations)
         if revocations.get("snapshot_digest") != exp_snap_sha:
@@ -392,7 +412,10 @@ def verify_revocations_manifest(
             snap_raw_sig = _b64u_decode(snap_sig_b64u)
         except Exception:
             return False, "SIGNATURE_INVALID: malformed snapshot_signature_b64u", 11
-        prev_d = revocations.get("previous_snapshot_digest") or "genesis"
+        prev_d_raw = revocations.get("previous_snapshot_digest")
+        if prev_d_raw is not None and (not isinstance(prev_d_raw, str) or not re.fullmatch(r"0x[0-9a-f]{64}", prev_d_raw)):
+            return False, "SCHEMA_OR_SERIALIZATION_INVALID: invalid previous_snapshot_digest", 10
+        prev_d = prev_d_raw if prev_d_raw is not None else "genesis"
         v2_msg = f"revocations.v2:{seq}:{prev_d}:{gen_at}:{min_ver}:{exp_snap_sha}".encode("utf-8")
         if not verify_es256(v2_msg, snap_raw_sig, jwk, force_stdlib=force_stdlib, require_native_crypto=require_native_crypto):
             return False, "SIGNATURE_INVALID: revocations.json v2 monotonic signature failed", 11

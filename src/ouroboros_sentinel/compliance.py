@@ -104,6 +104,12 @@ def build_owasp_agentic_bundle(
             }
         )
 
+    mapped_cwes = {rule for meta in CONTROL_CATALOG.values() for rule in meta["rules"]}
+    unmapped_blocking = [
+        f for f in normalized if f["cwe_id"] not in mapped_cwes and f["severity"] in ("CRITICAL", "HIGH")
+    ]
+    overall_fail = failed_controls > 0 or len(unmapped_blocking) > 0
+
     bundle_core = {
         "schema": "ouroboros-compliance-pack/v1",
         "framework": "owasp-agentic-top10-2026",
@@ -111,10 +117,11 @@ def build_owasp_agentic_bundle(
         "target": target,
         "engine_version": engine_version,
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "overall_status": "PASS" if failed_controls == 0 else "FAIL",
+        "overall_status": "FAIL" if overall_fail else "PASS",
         "controls_passed": sum(1 for c in controls_out if c["status"] == "PASS"),
         "controls_warn": sum(1 for c in controls_out if c["status"] == "WARN"),
         "controls_failed": failed_controls,
+        "unmapped_blocking_findings": len(unmapped_blocking),
         "controls": controls_out,
         "verification": {
             "offline_jwks_url": JWKS_URL,

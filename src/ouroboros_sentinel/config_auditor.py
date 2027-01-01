@@ -10,6 +10,7 @@ or Claude Code (`.mcp.json`) configurations for:
 
 from __future__ import annotations
 
+import json
 from . import verifier
 from pathlib import Path
 import re
@@ -127,7 +128,8 @@ def audit_mcp_config_dict(
         cmd = str(cfg.get("command", "")).strip()
         args = [str(a) for a in (cfg.get("args") or [])] if isinstance(cfg.get("args"), list) else []
         url = str(cfg.get("url", "")).strip()
-        env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        env_raw = cfg.get("env")
+        env: Dict[str, Any] = env_raw if isinstance(env_raw, dict) else {}
 
         srv_findings: List[Dict[str, Any]] = []
 
@@ -146,7 +148,10 @@ def audit_mcp_config_dict(
                 )
 
         cmd_base = Path(cmd).name.lower() if cmd else ""
-        if cmd_base in SHELL_COMMANDS and any(a in ("-c", "/c", "-Command") for a in args):
+        if cmd_base in SHELL_COMMANDS and any(
+            str(a).lower() in ("-c", "/c", "-command", "-encodedcommand", "-enc")
+            for a in args
+        ):
             srv_findings.append(
                 {
                     "server": name,
@@ -157,7 +162,10 @@ def audit_mcp_config_dict(
             )
 
         joined = " ".join([cmd, *args]).lower()
-        is_proxied = ("ouroboros_sentinel" in joined and "proxy" in joined) or ("sentinel-proxy" in joined)
+        is_proxied = (
+            cmd_base in ("sentinel-proxy", "sentinel-proxy.exe")
+            or ("ouroboros_sentinel" in args and "proxy" in args)
+        )
         is_remote = bool(url)
         if cmd and not is_proxied and not is_remote:
             srv_findings.append(
