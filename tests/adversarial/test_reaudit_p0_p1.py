@@ -284,11 +284,11 @@ class TestReauditP0P1(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             # Simulate frozen wall-clock while monotonic elapsed 120s -> Exit 19
             hwm_data = json.loads(hwm.read_text(encoding="utf-8"))
-            hwm_data["last_monotonic_sec"] = max(0.0, time.monotonic() - 120.0)
+            hwm_data["last_monotonic_sec"] = time.monotonic() - 120.0
             hwm_data["max_observed_utc"] = float(self.now)
             hwm.write_text(json.dumps(hwm_data), encoding="utf-8")
             rc_clk, msg_clk, _ = verifier.verify_bundle(
-                passport, self.v_jwks, self.rev_v2, now=self.now + 10,
+                passport, self.v_jwks, self.rev_v2, now=self.now,
                 enterprise_jwks=self.e_jwks, enterprise_approval=app,
                 revocation_state_path=hwm, freshness_policy="sealed-72h", exit_profile="sealed",
             )

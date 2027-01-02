@@ -376,25 +376,51 @@ class TestRev14ReauditClosure(unittest.TestCase):
                 cli_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 cli_s.connect(str(sock_p))
                 try:
+                    import re as _re
+                    from unittest import mock as _mock
                     ev_p = Path(td) / "ev.dsse.json"
                     real_dig = "sha256:" + "1234567890abcdef" * 4
+                    cid_val = "abcdef0123456789" * 2
+                    proc_sample = ""
+                    for pp in (Path(f"/proc/{os.getpid()}/cgroup"), Path(f"/proc/{os.getpid()}/mountinfo")):
+                        if pp.is_file():
+                            proc_sample += pp.read_text(encoding="utf-8", errors="ignore")
+                    m_cid = _re.search(r"[0-9a-f]{12,64}", proc_sample.lower())
+                    if m_cid and len(set(m_cid.group(0))) > 1:
+                        cid_val = m_cid.group(0)
                     ev_dsse = airgap.create_runtime_evidence_attestation(
                         self.e_priv_jwk,
                         oci_digest=real_dig,
                         peer_uid=os.geteuid(),
-                        container_id="abcdef0123456789" * 2,
+                        container_id=cid_val,
                     )
                     ev_p.write_text(json.dumps(ev_dsse), encoding="utf-8")
                     os.chmod(ev_p, 0o600)
-                    proxy.verify_uds_peer_identity(
-                        cli_s,
-                        expected_peer_uid=os.geteuid(),
-                        measured_impl={"mode": "oci_image", "oci_digest": real_dig},
-                        backend_runtime_evidence=str(ev_p),
-                        enterprise_jwks=self.e_jwks,
-                        require_key_roles=True,
-                        sealed=True,
+                    ctx_mgr = (
+                        _mock.patch.object(Path, "read_text", return_value=f"0::/docker/{cid_val}\n")
+                        if not m_cid else
+                        _mock.patch.object(Path, "exists", wraps=Path.exists)
                     )
+                    if not m_cid:
+                        # Inject matching cgroup/mountinfo line only if host has no 12-hex container ID
+                        orig_rt = Path.read_text
+
+                        def _rt(self_p: Path, *a, **kw):
+                            if self_p.parts[:2] == ("/", "proc") and self_p.name in ("cgroup", "mountinfo"):
+                                return f"0::/docker/{cid_val}\n"
+                            return orig_rt(self_p, *a, **kw)
+
+                        ctx_mgr = _mock.patch.object(Path, "read_text", _rt)
+                    with ctx_mgr:
+                        proxy.verify_uds_peer_identity(
+                            cli_s,
+                            expected_peer_uid=os.geteuid(),
+                            measured_impl={"mode": "oci_image", "oci_digest": real_dig},
+                            backend_runtime_evidence=str(ev_p),
+                            enterprise_jwks=self.e_jwks,
+                            require_key_roles=True,
+                            sealed=True,
+                        )
                     with self.assertRaises(proxy.LockfileIntegrityError) as ctx_uid:
                         proxy.verify_uds_peer_identity(
                             cli_s,
