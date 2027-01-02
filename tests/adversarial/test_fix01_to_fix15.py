@@ -233,6 +233,7 @@ class TestFix01ToFix15(unittest.TestCase):
                 revocation_state=str(hwm),
                 init_revocation_state=True,
                 sealed=True,
+                allow_unwitnessed_local_hwm=True,
                 pin_target=None,
                 err_out=err,
             )
@@ -251,6 +252,7 @@ class TestFix01ToFix15(unittest.TestCase):
                 enterprise_approval=str(p / "ea.json"),
                 revocation_state=str(hwm),
                 sealed=True,
+                allow_unwitnessed_local_hwm=True,
                 pin_target=f"oci_image:registry.local/mcp/srv@sha256:{'1' * 64}",
                 err_out=err2,
             )
@@ -269,6 +271,7 @@ class TestFix01ToFix15(unittest.TestCase):
                 enterprise_approval=str(p / "ea.json"),
                 revocation_state=str(hwm),
                 sealed=True,
+                allow_unwitnessed_local_hwm=True,
                 pin_target=f"oci_image:registry.local/mcp/srv@sha256:{oci_hex}",
                 err_out=err3,
             )
@@ -322,6 +325,7 @@ class TestFix01ToFix15(unittest.TestCase):
                 revocation_state=str(p / "hwm.json"),
                 init_revocation_state=True,
                 sealed=True,
+                allow_unwitnessed_local_hwm=True,
                 pin_target=str(srv_dir),
                 client_in=cin,
                 client_out=cout,
@@ -550,11 +554,30 @@ class TestFix01ToFix15(unittest.TestCase):
             c_bad, _, _ = verify_offline.verify_bundle(self.passport, self.v_jwks, self.rev1, now=self.now, exit_profile="sealed")
             self.assertEqual(c_bad, 23)
 
-            # Full sealed mode -> Exit 0 + OS-SEALED-01
-            c_ok, m_ok, _ = verify_offline.verify_bundle(
+            # Sealed mode without monotonic_state_cmd downgrades banner to OS-LOCAL-HWM-NON-SEALED
+            c_local, m_local, _ = verify_offline.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=self.now,
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm_f, init_revocation_state=True, exit_profile="sealed",
+            )
+            self.assertEqual(c_local, 0, m_local)
+            self.assertIn("OS-LOCAL-HWM-NON-SEALED", m_local)
+            self.assertNotIn("OS-SEALED-01", m_local)
+
+            # Full sealed mode WITH monotonic witness -> Exit 0 + OS-SEALED-01
+            wf_15 = p / "w15.json"
+            wpy_15 = p / "w15.py"
+            wpy_15.write_text(
+                f"import sys; from pathlib import Path; wf=Path(r'{wf_15}')\n"
+                "if sys.argv[1]=='read': print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
+                "else: wf.write_text(sys.stdin.read())\n",
+                encoding="utf-8",
+            )
+            c_ok, m_ok, _ = verify_offline.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=self.now,
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=p / "hwm_w.json", init_revocation_state=True,
+                monotonic_state_cmd=[sys.executable, str(wpy_15)], exit_profile="sealed",
             )
             self.assertEqual(c_ok, 0, m_ok)
             self.assertIn("OS-SEALED-01", m_ok)
@@ -601,10 +624,17 @@ class TestPromotionSlotRollback(unittest.TestCase):
         (slots / "A").mkdir(parents=True, exist_ok=True)
         (slots / "B").mkdir(parents=True, exist_ok=True)
         state_out = root / "promotion-state.dsse.json"
+        orig_atomic = verifier.atomic_write_json
+
+        def _fail_state_out_only(path: Path, data: dict) -> None:
+            if str(path).endswith(".txn.json"):
+                return orig_atomic(path, data)
+            raise OSError("injected durable-state write failure")
+
         with mock.patch.object(
             verifier,
             "atomic_write_json",
-            side_effect=OSError("injected durable-state write failure"),
+            side_effect=_fail_state_out_only,
         ):
             return airgap.verify_promotion_transition(
                 {},
@@ -674,6 +704,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 "if sys.argv[1] == 'read':\n"
                 "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
                 "else:\n"
+                "    sys.stdin.read()\n"
                 "    sys.exit(1)\n",
                 encoding="utf-8",
             )
@@ -738,6 +769,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 "if sys.argv[1] == 'read':\n"
                 "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
                 "else:\n"
+                "    sys.stdin.read()\n"
                 "    sys.exit(1)\n",
                 encoding="utf-8",
             )
@@ -785,7 +817,7 @@ class TestRev13Hardening(unittest.TestCase):
             hwm = p / "hwm.json"
             witness_py = p / "fail_w.py"
             witness_py.write_text(
-                "import sys\nif sys.argv[1] == 'read':\n    print('{\"revocation_sequence\":0}')\nelse:\n    sys.exit(1)\n",
+                "import sys\nif sys.argv[1] == 'read':\n    print('{\"revocation_sequence\":0}')\nelse:\n    sys.stdin.read()\n    sys.exit(1)\n",
                 encoding="utf-8",
             )
             rc, msg, _ = verifier.verify_bundle(

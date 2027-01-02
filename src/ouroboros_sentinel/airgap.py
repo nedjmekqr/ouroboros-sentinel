@@ -578,6 +578,7 @@ def verify_promotion_transition(
     healthcheck_cmd: list[str] | None = None,
     state_only: bool = False,
     sealed: bool = False,
+    allow_unwitnessed_local_hwm: bool = False,
 ) -> tuple[int, str]:
     """Verify Schema E monotonic promotion / anti-rollback state transition (returns §7 exit codes)."""
     now_ts = time.time() if now is None else float(now)
@@ -597,6 +598,8 @@ def verify_promotion_transition(
     elif healthcheck_cmd:
         return 10, "SCHEMA_OR_SERIALIZATION_INVALID: --healthcheck-cmd requires --slots-dir and --active-link"
 
+    if sealed and not allow_unwitnessed_local_hwm:
+        require_monotonic_witness = True
     if require_monotonic_witness and not monotonic_state_cmd:
         return 22, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd"
     if enterprise_jwks is None or candidate_envelope is None:
@@ -626,6 +629,107 @@ def verify_promotion_transition(
     if not slot_name or not re.fullmatch(r"[A-Za-z0-9._-]+", slot_name):
         return 10, "SCHEMA_OR_SERIALIZATION_INVALID: invalid active_slot identifier"
 
+    with verifier._exclusive_state_lock(state_out_path):
+        txn_path = Path(f"{state_out_path}.txn.json")
+        rec_path = Path(f"{state_out_path}.recovery_required.json")
+        if rec_path.exists() or txn_path.exists():
+            j_src = rec_path if rec_path.exists() else txn_path
+            try:
+                j_doc = verifier.loads_strict(j_src.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return 22, f"OS_WITNESS_RECOVERY_REQUIRED: unreadable promotion witness journal ({exc})"
+            has_witness_txn = bool(j_doc.get("has_witness", bool(j_doc.get("pre_witness") or j_doc.get("candidate_witness"))))
+            if has_witness_txn:
+                if not monotonic_state_cmd:
+                    return 22, "OS_WITNESS_RECOVERY_REQUIRED: pending promotion witness transaction requires --monotonic-state-cmd to reconcile"
+                rj_ok, rj_state, rj_err = _read_promotion_witness(monotonic_state_cmd)
+                if not rj_ok:
+                    verifier.atomic_write_json(rec_path, j_doc)
+                    return 22, f"OS_WITNESS_RECOVERY_REQUIRED: {rj_err}"
+                if rj_state == j_doc.get("candidate_witness"):
+                    verifier.atomic_write_json(state_out_path, j_doc["candidate_envelope"])
+                    if j_doc.get("active_link") and j_doc.get("target_slot"):
+                        _switch_active_slot_link(Path(j_doc["active_link"]), Path(j_doc["target_slot"]))
+                elif rj_state == j_doc.get("pre_witness"):
+                    prev_b64 = j_doc.get("prev_state_b64")
+                    _restore_state_file(state_out_path, base64.b64decode(prev_b64) if isinstance(prev_b64, str) else None)
+                    if j_doc.get("active_link") and j_doc.get("target_slot"):
+                        al = Path(j_doc["active_link"])
+                        ts_p = Path(j_doc["target_slot"])
+                        if al.is_symlink() and os.readlink(al) == str(ts_p):
+                            _restore_active_slot_link(al, installed_target=ts_p, previous_target=j_doc.get("prev_link_target"))
+                else:
+                    verifier.atomic_write_json(rec_path, j_doc)
+                    return 22, "OS_WITNESS_RECOVERY_REQUIRED: promotion witness matches neither pre-state nor candidate"
+            else:
+                disk_matches_cand = False
+                if state_out_path.exists():
+                    try:
+                        disk_matches_cand = (
+                            verifier.loads_strict(state_out_path.read_text(encoding="utf-8")) == j_doc.get("candidate_envelope")
+                        )
+                    except Exception:
+                        disk_matches_cand = False
+                if disk_matches_cand:
+                    if j_doc.get("active_link") and j_doc.get("target_slot"):
+                        _switch_active_slot_link(Path(j_doc["active_link"]), Path(j_doc["target_slot"]))
+                else:
+                    prev_b64 = j_doc.get("prev_state_b64")
+                    _restore_state_file(state_out_path, base64.b64decode(prev_b64) if isinstance(prev_b64, str) else None)
+                    if j_doc.get("active_link") and j_doc.get("target_slot"):
+                        al = Path(j_doc["active_link"])
+                        ts_p = Path(j_doc["target_slot"])
+                        if al.is_symlink() and os.readlink(al) == str(ts_p):
+                            _restore_active_slot_link(al, installed_target=ts_p, previous_target=j_doc.get("prev_link_target"))
+            txn_path.unlink(missing_ok=True)
+            rec_path.unlink(missing_ok=True)
+            verifier._fsync_parent_dir(state_out_path)
+
+        return _verify_promotion_transition_locked(
+            cand=cand,
+            slot_name=slot_name,
+            candidate_envelope=candidate_envelope,
+            current_state=current_state,
+            current_envelope=current_envelope,
+            break_glass_envelope=break_glass_envelope,
+            enterprise_jwks=enterprise_jwks,
+            state_out_path=state_out_path,
+            txn_path=txn_path,
+            rec_path=rec_path,
+            init_promotion=init_promotion,
+            now_ts=now_ts,
+            monotonic_state_cmd=monotonic_state_cmd,
+            require_key_roles=require_key_roles,
+            slots_dir=slots_dir,
+            active_link=active_link,
+            healthcheck_cmd=healthcheck_cmd,
+            sealed=sealed,
+            allow_unwitnessed_local_hwm=allow_unwitnessed_local_hwm,
+        )
+
+
+def _verify_promotion_transition_locked(
+    *,
+    cand: dict[str, Any],
+    slot_name: str,
+    candidate_envelope: dict[str, Any],
+    current_state: dict[str, Any] | None,
+    current_envelope: dict[str, Any] | None,
+    break_glass_envelope: dict[str, Any] | None,
+    enterprise_jwks: dict[str, Any],
+    state_out_path: Path,
+    txn_path: Path,
+    rec_path: Path,
+    init_promotion: bool,
+    now_ts: float,
+    monotonic_state_cmd: list[str] | None,
+    require_key_roles: bool,
+    slots_dir: Path | None,
+    active_link: Path | None,
+    healthcheck_cmd: list[str] | None,
+    sealed: bool,
+    allow_unwitnessed_local_hwm: bool,
+) -> tuple[int, str]:
     disk_cur: dict[str, Any] | None = None
     disk_used_bg_ids: set[str] = set()
     prev_state_bytes: bytes | None = None
@@ -687,39 +791,6 @@ def verify_promotion_transition(
             cur_bg_check.add(str(c_bg_check["authorization_id"]).strip())
         if not disk_used_bg_ids.issubset(cur_bg_check):
             return 25, "RECOVERY_AUTH_INVALID: --current dropped historical used_break_glass_ids recorded in --state-out"
-
-    txn_path = Path(f"{state_out_path}.txn.json")
-    rec_path = Path(f"{state_out_path}.recovery_required.json")
-    if rec_path.exists() or txn_path.exists():
-        if not monotonic_state_cmd:
-            return 22, "OS_WITNESS_RECOVERY_REQUIRED: pending promotion witness transaction requires --monotonic-state-cmd to reconcile"
-        j_src = rec_path if rec_path.exists() else txn_path
-        try:
-            j_doc = verifier.loads_strict(j_src.read_text(encoding="utf-8"))
-        except Exception as exc:
-            return 22, f"OS_WITNESS_RECOVERY_REQUIRED: unreadable promotion witness journal ({exc})"
-        rj_ok, rj_state, rj_err = _read_promotion_witness(monotonic_state_cmd)
-        if not rj_ok:
-            verifier.atomic_write_json(rec_path, j_doc)
-            return 22, f"OS_WITNESS_RECOVERY_REQUIRED: {rj_err}"
-        if rj_state == j_doc.get("candidate_witness"):
-            verifier.atomic_write_json(state_out_path, j_doc["candidate_envelope"])
-            if j_doc.get("active_link") and j_doc.get("target_slot"):
-                _switch_active_slot_link(Path(j_doc["active_link"]), Path(j_doc["target_slot"]))
-        elif rj_state == j_doc.get("pre_witness"):
-            prev_b64 = j_doc.get("prev_state_b64")
-            _restore_state_file(state_out_path, base64.b64decode(prev_b64) if isinstance(prev_b64, str) else None)
-            if j_doc.get("active_link") and j_doc.get("target_slot"):
-                al = Path(j_doc["active_link"])
-                ts_p = Path(j_doc["target_slot"])
-                if al.is_symlink() and os.readlink(al) == str(ts_p):
-                    _restore_active_slot_link(al, installed_target=ts_p, previous_target=j_doc.get("prev_link_target"))
-        else:
-            verifier.atomic_write_json(rec_path, j_doc)
-            return 22, "OS_WITNESS_RECOVERY_REQUIRED: promotion witness matches neither pre-state nor candidate"
-        txn_path.unlink(missing_ok=True)
-        rec_path.unlink(missing_ok=True)
-        verifier._fsync_parent_dir(state_out_path)
 
     hw_state: dict[str, Any] = {
         "promotion_sequence": 0,
@@ -868,7 +939,7 @@ def verify_promotion_transition(
             if hc.returncode != 0:
                 return 16, f"SLOT_HEALTHCHECK_FAILED: leaving prior active slot untouched (rc={hc.returncode})"
 
-    # Pre-commit validation: verify active_link is symlink or absent before mutating anything
+    # Pre-commit validation: verify active_link is symlink or absent and persist WAL BEFORE mutating anything
     prev_link_target: str | None = None
     switched_link = False
     cand_witness_payload = {
@@ -880,45 +951,90 @@ def verify_promotion_transition(
         "used_break_glass_ids": sorted(new_used_bg_ids),
     }
 
-    with verifier._exclusive_state_lock(state_out_path):
-        if target_slot is not None and active_link is not None:
-            try:
-                if active_link.is_symlink():
-                    prev_link_target = os.readlink(active_link)
-                elif os.path.lexists(active_link):
-                    return 22, f"SLOT_SWITCH_FAILED: active-link path exists but is not a symlink ({active_link})"
-                _switch_active_slot_link(active_link, target_slot)
-                switched_link = True
-            except Exception as exc:
-                return 22, f"SLOT_SWITCH_FAILED: {exc}"
-
-        txn_doc = {
-            "schema": "ouroboros.promotion_txn.v1",
-            "pre_witness": hw_state,
-            "candidate_witness": cand_witness_payload,
-            "prev_state_b64": base64.b64encode(prev_state_bytes).decode("ascii") if prev_state_bytes is not None else None,
-            "candidate_envelope": candidate_envelope,
-            "active_link": str(active_link) if active_link is not None else None,
-            "target_slot": str(target_slot) if target_slot is not None else None,
-            "prev_link_target": prev_link_target,
-        }
-        if monotonic_state_cmd:
-            try:
-                verifier.atomic_write_json(txn_path, txn_doc)
-            except Exception as exc:
-                if switched_link and active_link is not None and target_slot is not None:
-                    try:
-                        _restore_active_slot_link(active_link, installed_target=target_slot, previous_target=prev_link_target)
-                    except Exception:
-                        pass
-                return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
-
+    if target_slot is not None and active_link is not None:
         try:
-            verifier.atomic_write_json(state_out_path, candidate_envelope)
+            if active_link.is_symlink():
+                prev_link_target = os.readlink(active_link)
+            elif os.path.lexists(active_link):
+                return 22, f"SLOT_SWITCH_FAILED: active-link path exists but is not a symlink ({active_link})"
+        except Exception as exc:
+            return 22, f"SLOT_SWITCH_FAILED: {exc}"
+
+    txn_doc = {
+        "schema": "ouroboros.promotion_txn.v2",
+        "has_witness": bool(monotonic_state_cmd),
+        "pre_witness": hw_state,
+        "candidate_witness": cand_witness_payload,
+        "prev_state_b64": base64.b64encode(prev_state_bytes).decode("ascii") if prev_state_bytes is not None else None,
+        "candidate_envelope": candidate_envelope,
+        "active_link": str(active_link) if active_link is not None else None,
+        "target_slot": str(target_slot) if target_slot is not None else None,
+        "prev_link_target": prev_link_target,
+    }
+    try:
+        verifier.atomic_write_json(txn_path, txn_doc)
+    except Exception as exc:
+        return 22, f"STATE_PERSISTENCE_FAILED: unable to write promotion WAL ({exc})"
+
+    if target_slot is not None and active_link is not None:
+        try:
+            _switch_active_slot_link(active_link, target_slot)
+            switched_link = True
         except Exception as exc:
             txn_path.unlink(missing_ok=True)
             verifier._fsync_parent_dir(state_out_path)
-            rollback_error: str | None = None
+            return 22, f"SLOT_SWITCH_FAILED: {exc}"
+
+    try:
+        verifier.atomic_write_json(state_out_path, candidate_envelope)
+    except Exception as exc:
+        txn_path.unlink(missing_ok=True)
+        verifier._fsync_parent_dir(state_out_path)
+        rollback_error: str | None = None
+        if switched_link and active_link is not None and target_slot is not None:
+            try:
+                _restore_active_slot_link(
+                    active_link,
+                    installed_target=target_slot,
+                    previous_target=prev_link_target,
+                )
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+        if rollback_error is not None:
+            return 22, (
+                f"STATE_PERSISTENCE_FAILED: {exc}; "
+                f"ACTIVE_LINK_ROLLBACK_FAILED: {rollback_error}"
+            )
+        if switched_link:
+            return 22, f"STATE_PERSISTENCE_FAILED: {exc}; active slot restored"
+        return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
+
+    if monotonic_state_cmd:
+        witness_err: str | None = None
+        try:
+            hw_w = subprocess.run(
+                [*monotonic_state_cmd, "write"],
+                input=json.dumps(cand_witness_payload, sort_keys=True, separators=(",", ":")),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if hw_w.returncode != 0:
+                witness_err = f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
+        except Exception as exc:
+            witness_err = f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+
+        r_ok, r_state, r_err = _read_promotion_witness(monotonic_state_cmd)
+        if r_ok and r_state == cand_witness_payload:
+            txn_path.unlink(missing_ok=True)
+            verifier._fsync_parent_dir(state_out_path)
+        elif (witness_err is not None) and r_ok and r_state == hw_state:
+            rb_errs: list[str] = []
+            try:
+                _restore_state_file(state_out_path, prev_state_bytes)
+            except Exception as state_rb_exc:
+                rb_errs.append(f"STATE_ROLLBACK_FAILED: {state_rb_exc}")
             if switched_link and active_link is not None and target_slot is not None:
                 try:
                     _restore_active_slot_link(
@@ -926,69 +1042,78 @@ def verify_promotion_transition(
                         installed_target=target_slot,
                         previous_target=prev_link_target,
                     )
-                except Exception as rollback_exc:
-                    rollback_error = str(rollback_exc)
-            if rollback_error is not None:
-                return 22, (
-                    f"STATE_PERSISTENCE_FAILED: {exc}; "
-                    f"ACTIVE_LINK_ROLLBACK_FAILED: {rollback_error}"
-                )
-            if switched_link:
-                return 22, f"STATE_PERSISTENCE_FAILED: {exc}; active slot restored"
-            return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
-
-        if monotonic_state_cmd:
-            witness_err: str | None = None
+                except Exception as link_rb_exc:
+                    rb_errs.append(f"ACTIVE_LINK_ROLLBACK_FAILED: {link_rb_exc}")
+            txn_path.unlink(missing_ok=True)
+            verifier._fsync_parent_dir(state_out_path)
+            if rb_errs:
+                return 22, f"{witness_err}; {'; '.join(rb_errs)}"
+            return 22, f"{witness_err}; active slot and state_out restored"
+        else:
             try:
-                hw_w = subprocess.run(
-                    [*monotonic_state_cmd, "write"],
-                    input=json.dumps(cand_witness_payload, sort_keys=True, separators=(",", ":")),
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                )
-                if hw_w.returncode != 0:
-                    witness_err = f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
-            except Exception as exc:
-                witness_err = f"STATE_MONOTONIC_CMD_FAILED: {exc}"
-
-            r_ok, r_state, r_err = _read_promotion_witness(monotonic_state_cmd)
-            if r_ok and r_state == cand_witness_payload:
+                verifier.atomic_write_json(rec_path, txn_doc)
                 txn_path.unlink(missing_ok=True)
                 verifier._fsync_parent_dir(state_out_path)
-            elif (witness_err is not None) and r_ok and r_state == hw_state:
-                rb_errs: list[str] = []
-                try:
-                    _restore_state_file(state_out_path, prev_state_bytes)
-                except Exception as state_rb_exc:
-                    rb_errs.append(f"STATE_ROLLBACK_FAILED: {state_rb_exc}")
-                if switched_link and active_link is not None and target_slot is not None:
-                    try:
-                        _restore_active_slot_link(
-                            active_link,
-                            installed_target=target_slot,
-                            previous_target=prev_link_target,
-                        )
-                    except Exception as link_rb_exc:
-                        rb_errs.append(f"ACTIVE_LINK_ROLLBACK_FAILED: {link_rb_exc}")
-                txn_path.unlink(missing_ok=True)
-                verifier._fsync_parent_dir(state_out_path)
-                if rb_errs:
-                    return 22, f"{witness_err}; {'; '.join(rb_errs)}"
-                return 22, f"{witness_err}; active slot and state_out restored"
-            else:
-                try:
-                    verifier.atomic_write_json(rec_path, txn_doc)
-                    txn_path.unlink(missing_ok=True)
-                    verifier._fsync_parent_dir(state_out_path)
-                except Exception as rec_exc:
-                    return 22, f"OS_WITNESS_RECOVERY_REQUIRED: witness state ambiguous and journal write failed ({rec_exc})"
-                return 22, (
-                    f"OS_WITNESS_RECOVERY_REQUIRED: promotion witness write/read ambiguous "
-                    f"(write_err={witness_err}, read_ok={r_ok}, read_err={r_err})"
-                )
+            except Exception as rec_exc:
+                return 22, f"OS_WITNESS_RECOVERY_REQUIRED: witness state ambiguous and journal write failed ({rec_exc})"
+            return 22, (
+                f"OS_WITNESS_RECOVERY_REQUIRED: promotion witness write/read ambiguous "
+                f"(write_err={witness_err}, read_ok={r_ok}, read_err={r_err})"
+            )
+    else:
+        txn_path.unlink(missing_ok=True)
+        verifier._fsync_parent_dir(state_out_path)
 
     if switched_link:
+        if sealed and allow_unwitnessed_local_hwm and not monotonic_state_cmd:
+            return 0, f"PROMOTION_VERIFIED_UNWITNESSED_LAB: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"
         return 0, f"PROMOTION_SLOT_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"
     return 0, f"PROMOTION_STATE_ONLY_VERIFIED [NO_SLOT_SWITCH]: target_slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"
+
+
+def create_runtime_evidence_attestation(
+    enterprise_priv_jwk: dict[str, Any],
+    *,
+    oci_digest: str,
+    peer_uid: int,
+    container_id: str,
+    socket_path: str = "/run/mcp/backend.sock",
+    now: float | None = None,
+    signer_cmd: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create an Enterprise-signed DSSE Runtime Evidence attestation for a UDS OCI backend."""
+    dig = str(oci_digest or "").strip().lower()
+    if not dig.startswith("sha256:"):
+        dig = f"sha256:{dig.removeprefix('0x')}"
+    hex64 = dig.removeprefix("sha256:")
+    if not _SHA256_HEX_RE.fullmatch(hex64) or len(set(hex64)) <= 1:
+        raise ValueError("oci_digest must be a valid non-placeholder sha256:<64hex> digest")
+    if type(peer_uid) is not int or peer_uid < 0:
+        raise ValueError("peer_uid must be a non-negative integer")
+    cid = str(container_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", cid) or len(set(cid)) <= 1:
+        raise ValueError("container_id must be a 12-64 char non-placeholder hex identifier")
+
+    now_ts = int(time.time() if now is None else now)
+    stmt = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": f"container:{cid}", "digest": {"sha256": hex64}}],
+        "predicateType": "https://ouroboros-sentinel.dev/schemas/runtime-evidence/v1",
+        "predicate": {
+            "oci_digest": f"sha256:{hex64}",
+            "peer_uid": peer_uid,
+            "container_id": cid,
+            "socket_path": str(socket_path or "/run/mcp/backend.sock"),
+            "issued_at": now_ts,
+            "expires_at": now_ts + 86400,
+        },
+    }
+    payload_bytes = json.dumps(stmt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload_type = "application/vnd.in-toto+json"
+    pae = verifier.dsse_pae(payload_type, payload_bytes)
+    sig = _sign_es256_p256(pae, priv_jwk=enterprise_priv_jwk, signer_cmd=signer_cmd)
+    return {
+        "payloadType": payload_type,
+        "payload": base64.b64encode(payload_bytes).decode("ascii"),
+        "signatures": [{"keyid": str(enterprise_priv_jwk["kid"]), "sig": base64.b64encode(sig).decode("ascii")}],
+    }

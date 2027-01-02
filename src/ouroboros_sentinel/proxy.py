@@ -745,18 +745,79 @@ def get_unix_peer_credentials(sock: socket.socket) -> Tuple[Optional[int], Optio
     return None, None, None
 
 
-def _load_verified_runtime_evidence(evidence_path: str) -> Dict[str, Any]:
+def _load_verified_runtime_evidence(
+    evidence_path: str,
+    *,
+    enterprise_jwks: Optional[Dict[str, Any]] = None,
+    require_key_roles: bool = False,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    if not enterprise_jwks:
+        raise LockfileIntegrityError(
+            "Backend runtime evidence verification requires --enterprise-key",
+            sealed_code=14,
+        )
     ev_p = Path(evidence_path).resolve()
     if not ev_p.is_file():
         raise LockfileIntegrityError(f"Backend runtime evidence file missing: {ev_p}", sealed_code=14)
     _verify_sealed_path_hygiene(ev_p, is_single_binary=True)
     try:
-        ev = verifier.loads_strict(ev_p.read_text(encoding="utf-8"))
+        ev_env = verifier.loads_strict(ev_p.read_text(encoding="utf-8"))
     except Exception as exc:
         raise LockfileIntegrityError(f"Invalid backend runtime evidence JSON: {exc}", sealed_code=14) from exc
-    if not isinstance(ev, dict):
-        raise LockfileIntegrityError("Backend runtime evidence must be a JSON object", sealed_code=14)
-    return ev
+    if not isinstance(ev_env, dict) or "payloadType" not in ev_env or "payload" not in ev_env or "signatures" not in ev_env:
+        raise LockfileIntegrityError("Backend runtime evidence must be a DSSE/ES256-signed envelope", sealed_code=14)
+
+    ok, err, stmt, _, _, sig_kid, _ = verifier.verify_dsse_envelope(
+        ev_env,
+        enterprise_jwks,
+        expected_role=("enterprise_approval" if require_key_roles else None),
+        require_role=False,
+    )
+    if not ok or stmt is None:
+        raise LockfileIntegrityError(f"Backend runtime evidence DSSE signature invalid: {err}", sealed_code=14)
+    if require_key_roles:
+        matched_key = next(
+            (k for k in (enterprise_jwks.get("keys") or []) if isinstance(k, dict) and str(k.get("kid") or "") == str(sig_kid or "")),
+            None,
+        )
+        k_role = str((matched_key or {}).get("ouroboros_role") or "").strip()
+        if k_role not in ("enterprise_approval", "runtime_attestor"):
+            raise LockfileIntegrityError(
+                f"Backend runtime evidence key role invalid ({k_role!r}; expected enterprise_approval or runtime_attestor)",
+                sealed_code=14,
+            )
+    if stmt.get("_type") != "https://in-toto.io/Statement/v1" or stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/runtime-evidence/v1":
+        raise LockfileIntegrityError("Backend runtime evidence has unexpected in-toto statement/predicateType", sealed_code=14)
+
+    pred = stmt.get("predicate")
+    if not isinstance(pred, dict):
+        raise LockfileIntegrityError("Backend runtime evidence missing predicate object", sealed_code=14)
+    oci_dig = str(pred.get("oci_digest") or "").strip().lower()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", oci_dig) or _is_placeholder_digest(oci_dig):
+        raise LockfileIntegrityError("Backend runtime evidence missing valid non-placeholder oci_digest", sealed_code=14)
+    subjs = stmt.get("subject") or []
+    subj_hex = str(((subjs[0] or {}).get("digest") or {}).get("sha256") or "").strip().lower() if subjs and isinstance(subjs[0], dict) else ""
+    if subj_hex and subj_hex != oci_dig.removeprefix("sha256:"):
+        raise LockfileIntegrityError("Backend runtime evidence subject digest does not match predicate oci_digest", sealed_code=14)
+
+    p_uid = pred.get("peer_uid")
+    if type(p_uid) is not int or p_uid < 0:
+        raise LockfileIntegrityError("Backend runtime evidence missing valid integer peer_uid", sealed_code=14)
+
+    cid = str(pred.get("container_id") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", cid) or len(set(cid)) <= 1:
+        raise LockfileIntegrityError("Backend runtime evidence missing valid container_id (12-64 hex chars)", sealed_code=14)
+
+    exp = pred.get("expires_at")
+    if exp is not None:
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            raise LockfileIntegrityError("Backend runtime evidence has non-numeric expires_at", sealed_code=14)
+        now_ts = time.time() if now is None else float(now)
+        if now_ts > float(exp):
+            raise LockfileIntegrityError("Backend runtime evidence attestation expired", sealed_code=14)
+
+    return pred
 
 
 def verify_uds_peer_identity(
@@ -765,6 +826,8 @@ def verify_uds_peer_identity(
     expected_peer_uid: Optional[int],
     measured_impl: Optional[Dict[str, Any]],
     backend_runtime_evidence: Optional[str],
+    enterprise_jwks: Optional[Dict[str, Any]] = None,
+    require_key_roles: bool = False,
     sealed: bool,
 ) -> None:
     """Enforce kernel SO_PEERCRED UID + /proc/<pid> / OCI runtime evidence binding on AF_UNIX peer."""
@@ -825,7 +888,11 @@ def verify_uds_peer_identity(
                 "--sealed UDS proxy with oci_image requires --backend-runtime-evidence",
                 sealed_code=14,
             )
-        ev = _load_verified_runtime_evidence(backend_runtime_evidence)
+        ev = _load_verified_runtime_evidence(
+            backend_runtime_evidence,
+            enterprise_jwks=enterprise_jwks,
+            require_key_roles=require_key_roles,
+        )
         ev_dig = str(ev.get("oci_digest") or "").strip().lower()
         want_dig = str(measured_impl.get("oci_digest") or "").strip().lower()
         if not ev_dig or ev_dig != want_dig:
@@ -833,12 +900,12 @@ def verify_uds_peer_identity(
                 f"Backend runtime evidence oci_digest mismatch ({ev_dig!r} != {want_dig!r})",
                 sealed_code=14,
             )
-        if "peer_uid" in ev and uid is not None and int(ev["peer_uid"]) != uid:
+        if uid is None or int(ev["peer_uid"]) != uid:
             raise LockfileIntegrityError(
                 f"Backend runtime evidence peer_uid mismatch ({ev['peer_uid']} != {uid})",
                 sealed_code=14,
             )
-        if "container_id" in ev and pid and pid > 0:
+        if pid and pid > 0:
             cid_prefix = str(ev["container_id"]).strip().lower()[:12]
             cg_p = Path(f"/proc/{pid}/cgroup")
             mi_p = Path(f"/proc/{pid}/mountinfo")
@@ -1459,7 +1526,7 @@ class SentinelFirewallState:
                     "approved_digest": app_digest,
                     "reason": qreason,
                     "quarantined_at": int(time.time()),
-                    "policy_version": "OS-SEALED-01/1.4",
+                    "policy_version": "OS-SEALED-01/1.5",
                     "reintegration_requires": "signed_enterprise_approval_or_operator_clear",
                 }
                 self.fatal_exit_code = 17
@@ -1788,6 +1855,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         expected_peer_uid: Optional[int] = None,
         measured_impl: Optional[Dict[str, Any]] = None,
         backend_runtime_evidence: Optional[str] = None,
+        enterprise_jwks: Optional[Dict[str, Any]] = None,
+        require_key_roles: bool = False,
         sealed: bool = False,
     ) -> None:
         super().__init__("localhost", timeout=timeout)
@@ -1795,6 +1864,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self._expected_peer_uid = expected_peer_uid
         self._measured_impl = measured_impl
         self._backend_runtime_evidence = backend_runtime_evidence
+        self._enterprise_jwks = enterprise_jwks
+        self._require_key_roles = require_key_roles
         self._sealed = sealed
 
     def connect(self) -> None:
@@ -1810,6 +1881,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
                 expected_peer_uid=self._expected_peer_uid,
                 measured_impl=self._measured_impl,
                 backend_runtime_evidence=self._backend_runtime_evidence,
+                enterprise_jwks=self._enterprise_jwks,
+                require_key_roles=self._require_key_roles,
                 sealed=self._sealed,
             )
         except Exception:
@@ -1835,6 +1908,8 @@ def _post_upstream(
     expected_peer_uid: Optional[int] = None,
     measured_impl: Optional[Dict[str, Any]] = None,
     backend_runtime_evidence: Optional[str] = None,
+    enterprise_jwks: Optional[Dict[str, Any]] = None,
+    require_key_roles: bool = False,
     sealed: bool = False,
 ) -> Tuple[int, str, Optional[str], bytes]:
     if upstream_url.startswith("unix://"):
@@ -1847,6 +1922,8 @@ def _post_upstream(
             expected_peer_uid=expected_peer_uid,
             measured_impl=measured_impl,
             backend_runtime_evidence=backend_runtime_evidence,
+            enterprise_jwks=enterprise_jwks,
+            require_key_roles=require_key_roles,
             sealed=sealed,
         )
         try:
@@ -1876,6 +1953,8 @@ def _build_http_handler(
     expected_peer_uid: Optional[int] = None,
     measured_impl: Optional[Dict[str, Any]] = None,
     backend_runtime_evidence: Optional[str] = None,
+    enterprise_jwks: Optional[Dict[str, Any]] = None,
+    require_key_roles: bool = False,
     sealed: bool = False,
 ) -> type:
     class _MCPHTTPProxyHandler(BaseHTTPRequestHandler):
@@ -1889,6 +1968,8 @@ def _build_http_handler(
             self.send_header("Content-Length", str(len(raw)))
             if session_id:
                 self.send_header("Mcp-Session-Id", session_id)
+            if code >= 400:
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(raw)
 
@@ -1949,6 +2030,8 @@ def _build_http_handler(
                     expected_peer_uid=expected_peer_uid,
                     measured_impl=measured_impl,
                     backend_runtime_evidence=backend_runtime_evidence,
+                    enterprise_jwks=enterprise_jwks,
+                    require_key_roles=require_key_roles,
                     sealed=sealed,
                 )
                 if len(body_bytes) > MAX_HTTP_BODY_BYTES:
@@ -2006,6 +2089,8 @@ def create_http_proxy_server(
     expected_peer_uid: Optional[int] = None,
     measured_impl: Optional[Dict[str, Any]] = None,
     backend_runtime_evidence: Optional[str] = None,
+    enterprise_jwks: Optional[Dict[str, Any]] = None,
+    require_key_roles: bool = False,
     sealed: bool = False,
 ) -> ThreadingHTTPServer:
     """Create a loopback Streamable HTTP reverse proxy enforcing SentinelFirewallState."""
@@ -2018,9 +2103,16 @@ def create_http_proxy_server(
         expected_peer_uid=expected_peer_uid,
         measured_impl=measured_impl,
         backend_runtime_evidence=backend_runtime_evidence,
+        enterprise_jwks=enterprise_jwks,
+        require_key_roles=require_key_roles,
         sealed=sealed,
     )
-    return ThreadingHTTPServer((listen_host, listen_port), handler)
+
+    class _DaemonHTTPProxyServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return _DaemonHTTPProxyServer((listen_host, listen_port), handler)
 
 
 def run_http_proxy(
@@ -2056,6 +2148,7 @@ def run_http_proxy(
     clear_quarantine: bool = False,
     monotonic_state_cmd: Optional[List[str]] = None,
     require_monotonic_witness: bool = False,
+    allow_unwitnessed_local_hwm: bool = False,
     require_key_roles: bool = False,
     expected_peer_uid: Optional[int] = None,
     backend_runtime_evidence: Optional[str] = None,
@@ -2066,6 +2159,8 @@ def run_http_proxy(
         exit_profile = "sealed"
         freshness_policy = "sealed-72h"
         require_lock = True
+        if not allow_unwitnessed_local_hwm:
+            require_monotonic_witness = True
         if update_lock or allow_new_tools or not dlp or allow_missing_revocations:
             cerr.write("[OUROBOROS SEALED POLICY] Disallowed flag under --sealed (--update-lock/--allow-new-tools/--no-dlp/--allow-missing-revocations).\n")
             return 16
@@ -2149,6 +2244,14 @@ def run_http_proxy(
             if bind_rc != 0:
                 return bind_rc
 
+    ent_jwks_loaded: Optional[Dict[str, Any]] = None
+    if enterprise_key:
+        try:
+            ent_raw = verifier.loads_strict(Path(enterprise_key).read_text(encoding="utf-8"))
+            ent_jwks_loaded = {"keys": [ent_raw]} if (isinstance(ent_raw, dict) and "keys" not in ent_raw) else ent_raw
+        except Exception:
+            ent_jwks_loaded = None
+
     if sealed and upstream.startswith("unix://"):
         if expected_peer_uid is None:
             cerr.write("[OUROBOROS SEALED ERROR] --sealed unix:// upstream requires --expected-peer-uid for SO_PEERCRED verification.\n")
@@ -2166,6 +2269,8 @@ def run_http_proxy(
                 expected_peer_uid=expected_peer_uid,
                 measured_impl=measured_impl,
                 backend_runtime_evidence=backend_runtime_evidence,
+                enterprise_jwks=ent_jwks_loaded,
+                require_key_roles=require_key_roles,
                 sealed=True,
             )
         except LockfileIntegrityError as exc:
@@ -2222,6 +2327,8 @@ def run_http_proxy(
                 expected_peer_uid=expected_peer_uid,
                 measured_impl=measured_impl,
                 backend_runtime_evidence=backend_runtime_evidence,
+                enterprise_jwks=ent_jwks_loaded,
+                require_key_roles=require_key_roles,
                 sealed=sealed,
             ),
         )
@@ -2245,6 +2352,8 @@ def run_http_proxy(
             expected_peer_uid=expected_peer_uid,
             measured_impl=measured_impl,
             backend_runtime_evidence=backend_runtime_evidence,
+            enterprise_jwks=ent_jwks_loaded,
+            require_key_roles=require_key_roles,
             sealed=sealed,
         )
         cerr.write(f"[OUROBOROS SENTINEL HTTP PROXY] listening=http://{host}:{port} upstream={upstream}\n")
@@ -2293,6 +2402,7 @@ def run_stdio_proxy(
     clear_quarantine: bool = False,
     monotonic_state_cmd: Optional[List[str]] = None,
     require_monotonic_witness: bool = False,
+    allow_unwitnessed_local_hwm: bool = False,
     require_key_roles: bool = False,
     client_in: Optional[TextIO] = None,
     client_out: Optional[TextIO] = None,
@@ -2305,6 +2415,8 @@ def run_stdio_proxy(
         freshness_policy = "sealed-72h"
         sanitize_env = True
         require_lock = True
+        if not allow_unwitnessed_local_hwm:
+            require_monotonic_witness = True
         if update_lock or allow_new_tools or not dlp or allow_missing_revocations:
             cerr.write("[OUROBOROS SEALED POLICY] Disallowed flag under --sealed (--update-lock/--allow-new-tools/--no-dlp/--allow-missing-revocations).\n")
             return 16
@@ -2654,13 +2766,22 @@ def run_stdio_proxy(
         except Exception:
             pass
         try:
-            t_up.join(timeout=3)
-            proc.wait(timeout=5)
+            proc.wait(timeout=3)
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=2)
             except Exception:
                 pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            t_up.join(timeout=2)
+        except Exception:
+            pass
         finally:
             _make_tree_writable_for_cleanup(tmp_root)
             tmp_home_ctx.cleanup()
@@ -2701,6 +2822,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM file when absent")
     p.add_argument("--monotonic-state-cmd", default=None, help="Optional external/TPM monotonic state command supporting 'read' and 'write'")
     p.add_argument("--require-monotonic-witness", action="store_true", help="Fail closed (Exit 22) if --monotonic-state-cmd is omitted")
+    p.add_argument("--allow-unwitnessed-local-hwm", action="store_true", help="Non-regulated lab override: allow --sealed without --monotonic-state-cmd")
     p.add_argument("--require-key-roles", action="store_true", help="Require explicit ouroboros_role JWK metadata on vendor and enterprise keys")
     p.add_argument("--rules-manifest", default=None, help="Optional path to signed rules-manifest.json")
     p.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="legacy")
@@ -2759,6 +2881,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             clear_quarantine=pargs.clear_quarantine,
             monotonic_state_cmd=mono_cmd,
             require_monotonic_witness=pargs.require_monotonic_witness,
+            allow_unwitnessed_local_hwm=pargs.allow_unwitnessed_local_hwm,
             require_key_roles=pargs.require_key_roles,
             expected_peer_uid=pargs.expected_peer_uid,
             backend_runtime_evidence=pargs.backend_runtime_evidence,
@@ -2801,6 +2924,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         clear_quarantine=pargs.clear_quarantine,
         monotonic_state_cmd=mono_cmd,
         require_monotonic_witness=pargs.require_monotonic_witness,
+        allow_unwitnessed_local_hwm=pargs.allow_unwitnessed_local_hwm,
         require_key_roles=pargs.require_key_roles,
     )
 

@@ -284,7 +284,11 @@ class TestProxyAndClientSecurity(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(raw)
 
-        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+        class _DaemonMockUpstreamServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        upstream = _DaemonMockUpstreamServer(("127.0.0.1", 0), _MockUpstream)
         t_up = threading.Thread(target=upstream.serve_forever, daemon=True)
         t_up.start()
 
@@ -332,8 +336,10 @@ class TestProxyAndClientSecurity(unittest.TestCase):
             finally:
                 px.shutdown()
                 px.server_close()
+                t_px.join(timeout=3)
                 upstream.shutdown()
                 upstream.server_close()
+                t_up.join(timeout=3)
 
     def test_13_http_proxy_refuses_non_loopback_by_default(self) -> None:
         rc = proxy.run_http_proxy("0.0.0.0:8787", "https://example.com/mcp", err_out=io.StringIO())

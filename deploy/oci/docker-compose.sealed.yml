@@ -27,7 +27,7 @@ services:
       - --expected-peer-uid
       - "10041"
       - --backend-runtime-evidence
-      - /run/ouroboros-evidence/backend-oci.json
+      - /run/ouroboros-evidence/backend-oci.dsse.json
       - --require-dsse
       - /var/lib/ouroboros/trust/passport.dsse.json
       - --jwks
@@ -44,6 +44,9 @@ services:
       - /var/lib/ouroboros/state/quarantine-state.json
       - --pin-target
       - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:30992a9959be0b6c4e0ec3291bcedf320a1abf6c71b053e9864370bb72342481
+    depends_on:
+      mcp-backend:
+        condition: service_healthy
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
@@ -66,6 +69,18 @@ services:
     pids_limit: 128
     mem_limit: 512m
     cpus: "1.0"
+    command:
+      - --mcp
+      - --listen
+      - unix:///run/mcp/backend.sock
+    healthcheck:
+      test: ["CMD", "ouroboros-sentinel", "--healthcheck-uds", "/run/mcp/backend.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      mcp-backend:
+        condition: service_healthy
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     volumes:

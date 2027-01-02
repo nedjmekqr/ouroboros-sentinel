@@ -276,6 +276,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pv.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
         pv.add_argument("--monotonic-state-cmd", default=None)
         pv.add_argument("--require-monotonic-witness", action="store_true")
+        pv.add_argument("--allow-unwitnessed-local-hwm", action="store_true")
         pv.add_argument("--require-key-roles", action="store_true")
         pargs = p.parse_args(raw_argv[1:])
         if pargs.action == "export":
@@ -291,6 +292,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             print(f"Exported sealed air-gap bundle to {pargs.out}")
             return 0
+        req_witness = bool(pargs.require_monotonic_witness or (pargs.exit_profile == "sealed" and not pargs.allow_unwitnessed_local_hwm))
         code, msg = airgap.verify_airgap_bundle(
             Path(pargs.bundle),
             jwks_path=Path(pargs.jwks),
@@ -301,7 +303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             exit_profile=pargs.exit_profile,
             init_revocation_state=pargs.init_revocation_state,
             monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
-            require_monotonic_witness=pargs.require_monotonic_witness,
+            require_monotonic_witness=req_witness,
             require_key_roles=pargs.require_key_roles,
         )
         print(msg)
@@ -319,6 +321,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--init-promotion", action="store_true")
         p.add_argument("--monotonic-state-cmd", default=None)
         p.add_argument("--require-monotonic-witness", action="store_true")
+        p.add_argument("--allow-unwitnessed-local-hwm", action="store_true")
         p.add_argument("--require-key-roles", action="store_true")
         p.add_argument("--slots-dir", default=None)
         p.add_argument("--active-link", default=None)
@@ -351,9 +354,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             healthcheck_cmd=shlex.split(pargs.healthcheck_cmd) if pargs.healthcheck_cmd else None,
             state_only=pargs.state_only,
             sealed=pargs.sealed,
+            allow_unwitnessed_local_hwm=pargs.allow_unwitnessed_local_hwm,
         )
         print(msg)
         return code
+
+    if raw_argv and raw_argv[0] == "sign-runtime-evidence":
+        from . import airgap, verifier
+
+        p = argparse.ArgumentParser(prog="ouroboros-sentinel sign-runtime-evidence")
+        p.add_argument("--enterprise-priv-jwk", required=True)
+        p.add_argument("--oci-digest", required=True)
+        p.add_argument("--peer-uid", type=int, required=True)
+        p.add_argument("--container-id", required=True)
+        p.add_argument("--socket-path", default="/run/mcp/backend.sock")
+        p.add_argument("--out", required=True)
+        pargs = p.parse_args(raw_argv[1:])
+        priv_jwk = verifier.loads_strict(Path(pargs.enterprise_priv_jwk).read_text(encoding="utf-8"))
+        env_doc = airgap.create_runtime_evidence_attestation(
+            priv_jwk,
+            oci_digest=pargs.oci_digest,
+            peer_uid=pargs.peer_uid,
+            container_id=pargs.container_id,
+            socket_path=pargs.socket_path,
+        )
+        Path(pargs.out).write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote DSSE runtime evidence attestation to {pargs.out}")
+        return 0
 
     if raw_argv and raw_argv[0] == "export-github-allowlist":
         from . import verifier
@@ -368,6 +395,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--init-revocation-state", action="store_true")
         p.add_argument("--monotonic-state-cmd", default=None)
         p.add_argument("--require-monotonic-witness", action="store_true")
+        p.add_argument("--allow-unwitnessed-local-hwm", action="store_true")
         p.add_argument("--require-key-roles", action="store_true")
         p.add_argument("--rules-manifest", default=None)
         p.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (default)")
@@ -424,7 +452,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 exit_profile=eff_profile,
                 rules_manifest=rules_manifest,
                 monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
-                require_monotonic_witness=pargs.require_monotonic_witness,
+                require_monotonic_witness=bool(pargs.require_monotonic_witness or (eff_profile == "sealed" and not pargs.allow_unwitnessed_local_hwm)),
                 require_key_roles=pargs.require_key_roles,
             )
             if code != 0 or not stmt:
@@ -441,10 +469,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "ouroborosTreeSha256": dig.get("ouroboros_tree_v1"),
                 "expiresAt": pred.get("expires_at"),
             })
+        if eff_profile == "sealed":
+            profile_label = "OS-SEALED-01" if pargs.monotonic_state_cmd else "local-hwm-non-sealed"
+        else:
+            profile_label = "vendor-only-non-sealed"
         out_txt = json.dumps(
             {
                 "schema": "ouroboros.github-mcp-allowlist.v1",
-                "assuranceProfile": "OS-SEALED-01" if eff_profile == "sealed" else "vendor-only-non-sealed",
+                "assuranceProfile": profile_label,
                 "allowedMcpServers": entries,
             },
             indent=2,
@@ -482,14 +514,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--mcp",
         action="store_true",
-        help="Start the stdio MCP server (equivalent to python -m ouroboros_sentinel.mcp_server)",
+        help="Start the MCP server (stdio by default, or HTTP/UDS when --listen is provided)",
+    )
+    parser.add_argument(
+        "--listen",
+        default=None,
+        help="Listen on HOST:PORT or unix:///path for Streamable HTTP/UDS MCP mode (use with --mcp)",
+    )
+    parser.add_argument(
+        "--healthcheck-uds",
+        metavar="SOCK_PATH",
+        default=None,
+        help="Probe a local AF_UNIX MCP server socket GET /health and exit 0 if healthy",
     )
     args = parser.parse_args(argv)
 
+    if args.healthcheck_uds:
+        from .mcp_server import check_uds_health
+        return check_uds_health(args.healthcheck_uds)
+
     if args.mcp:
         from .mcp_server import main as mcp_main
-        mcp_main()
-        return 0
+        mcp_argv = ["--listen", args.listen] if args.listen else []
+        return mcp_main(mcp_argv)
 
     if args.audit:
         return run_audit(

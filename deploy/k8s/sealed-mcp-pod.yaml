@@ -83,7 +83,7 @@ spec:
         - --expected-peer-uid
         - "10041"
         - --backend-runtime-evidence
-        - /evidence/backend-oci.json
+        - /evidence/backend-oci.dsse.json
         - --require-dsse
         - /trust/passport.dsse.json
         - --jwks
@@ -118,6 +118,19 @@ spec:
           mountPath: /run/mcp
     - name: mcp-server
       image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:30992a9959be0b6c4e0ec3291bcedf320a1abf6c71b053e9864370bb72342481
+      command:
+        - ouroboros-sentinel
+        - --mcp
+        - --listen
+        - unix:///run/mcp/backend.sock
+      readinessProbe:
+        exec:
+          command:
+            - ouroboros-sentinel
+            - --healthcheck-uds
+            - /run/mcp/backend.sock
+        initialDelaySeconds: 1
+        periodSeconds: 5
       securityContext:
         runAsUser: 10041
         runAsGroup: 10041

@@ -11,8 +11,13 @@ Run with:
 
 from __future__ import annotations
 
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
+import socket
+import socketserver
 import sys
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 import urllib.error
@@ -20,7 +25,7 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = "ouroboros-sentinel"
-SERVER_VERSION = "3.12.5"
+SERVER_VERSION = "3.12.6"
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 DEFAULT_EDGE_URL = "https://api.ouroboros-sentinel.dev"
@@ -993,12 +998,176 @@ class OuroborosMCPServer:
                 out_stream.write(json.dumps(response) + "\n")
                 out_stream.flush()
 
+    def _build_http_handler(self) -> type:
+        server_ref = self
 
-def main() -> None:
+        class _MCPHTTPServerHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, obj: Any) -> None:
+                raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if code >= 400:
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.split("?", 1)[0] == "/health":
+                    self._send_json(
+                        200,
+                        {"status": "ok", "server": SERVER_NAME, "version": SERVER_VERSION},
+                    )
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Origin"):
+                    self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Cross-origin Origin header rejected"}})
+                    return
+                if self.headers.get("Transfer-Encoding"):
+                    self._send_json(411, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Transfer-Encoding chunked unsupported"}})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length < 0 or length > 10 * 1024 * 1024:
+                        self._send_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body exceeds 10 MB limit"}})
+                        return
+                    raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                    from . import verifier
+                    req = verifier.loads_strict(raw_body.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                    return
+
+                if isinstance(req, list):
+                    responses = []
+                    for item in req:
+                        r = server_ref.handle_message(item)
+                        if r is not None:
+                            responses.append(r)
+                    if not responses:
+                        self.send_response(202)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(200, responses)
+                    return
+
+                resp = server_ref.handle_message(req)
+                if resp is None:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(200, resp)
+
+        return _MCPHTTPServerHandler
+
+    def create_http_or_uds_server(self, listen: str) -> Any:
+        """Create a Streamable HTTP / AF_UNIX UDS server for this MCP server."""
+        handler = self._build_http_handler()
+        if listen.startswith("unix://"):
+            unix_srv_cls = getattr(socketserver, "UnixStreamServer", None)
+            if not hasattr(socket, "AF_UNIX") or unix_srv_cls is None:
+                raise RuntimeError("unix:// sockets are only supported on POSIX")
+            sock_path = Path(listen[len("unix://"):])
+            try:
+                sock_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            sock_path.unlink(missing_ok=True)
+
+            class _UnixMCPServer(socketserver.ThreadingMixIn, unix_srv_cls):  # type: ignore[valid-type, misc]
+                daemon_threads = True
+
+            srv: Any = _UnixMCPServer(str(sock_path), handler)
+            os.chmod(sock_path, 0o660)
+            return srv
+
+        host_part, _, port_part = listen.rpartition(":")
+        if not host_part or not port_part:
+            raise ValueError(f"Expected HOST:PORT or unix:///path, got {listen!r}")
+        host = host_part.strip("[]")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError(f"Refusing non-loopback MCP bind host {host!r}; use unix:// or 127.0.0.1")
+
+        class _LoopbackMCPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        return _LoopbackMCPServer((host, int(port_part)), handler)
+
+    def serve_http_or_uds(self, listen: str) -> int:
+        """Run Streamable HTTP / AF_UNIX UDS MCP server until interrupted."""
+        srv = self.create_http_or_uds_server(listen)
+        sys.stderr.write(f"[OUROBOROS MCP SERVER] listening={listen} version={SERVER_VERSION}\n")
+        sys.stderr.flush()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+            if listen.startswith("unix://"):
+                Path(listen[len("unix://"):]).unlink(missing_ok=True)
+        return 0
+
+
+def check_uds_health(sock_path: str, timeout: float = 3.0) -> int:
+    """Probe a local AF_UNIX MCP server socket GET /health and return 0 if healthy."""
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        sys.stderr.write("AF_UNIX not supported on this platform\n")
+        return 1
+    clean_path = sock_path[len("unix://"):] if sock_path.startswith("unix://") else sock_path
+    s = socket.socket(af_unix, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(clean_path)
+        s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        chunks: List[bytes] = []
+        while True:
+            buf = s.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        head, _, body = raw.partition("\r\n\r\n")
+        status_line = head.splitlines()[0] if head.splitlines() else ""
+        if " 200 " not in status_line:
+            sys.stderr.write(f"Unhealthy status: {status_line}\n")
+            return 1
+        data = json.loads(body)
+        if data.get("status") != "ok":
+            sys.stderr.write(f"Unexpected health payload: {data}\n")
+            return 1
+        print("OK")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"UDS healthcheck failed for {clean_path}: {exc}\n")
+        return 1
+    finally:
+        s.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     """CLI entrypoint for `python -m ouroboros_sentinel.mcp_server`."""
+    p = argparse.ArgumentParser(prog="ouroboros-sentinel-mcp")
+    p.add_argument("--listen", default=None, help="Listen on HOST:PORT or unix:///path instead of stdio")
+    p.add_argument("--healthcheck-uds", default=None, help="Probe AF_UNIX MCP socket /health and exit")
+    args = p.parse_args(argv)
+    if args.healthcheck_uds:
+        return check_uds_health(args.healthcheck_uds)
     server = OuroborosMCPServer()
+    if args.listen:
+        return server.serve_http_or_uds(args.listen)
     server.serve_stdio()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

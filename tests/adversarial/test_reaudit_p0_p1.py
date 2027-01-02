@@ -147,6 +147,7 @@ class TestReauditP0P1(unittest.TestCase):
                 lock_file=str(lock_p), pin_target=str(srv_dir), sealed=True,
                 require_dsse=str(p_pass), jwks=str(p_jwks), revocations=str(p_rev),
                 enterprise_key=str(p_ek), enterprise_approval=str(p_ea), revocation_state=str(p_hwm),
+                allow_unwitnessed_local_hwm=True,
                 client_in=cin, client_out=cout, err_out=io.StringIO(),
             )
             self.assertEqual(rc, 10)
@@ -172,6 +173,7 @@ class TestReauditP0P1(unittest.TestCase):
                 lock_file=str(lock_p2), pin_target=str(srv_dir), sealed=True,
                 require_dsse=str(p_pass2), jwks=str(p_jwks), revocations=str(p_rev),
                 enterprise_key=str(p_ek), enterprise_approval=str(p_ea2), revocation_state=str(p_hwm2),
+                allow_unwitnessed_local_hwm=True,
                 client_in=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n'),
                 client_out=cout2, err_out=io.StringIO(),
             )
@@ -207,7 +209,11 @@ class TestReauditP0P1(unittest.TestCase):
                 self.send_header("Location", "http://127.0.0.1:9999/steal")
                 self.end_headers()
 
-        up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Up)
+        class _DaemonUpServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        up_srv = _DaemonUpServer(("127.0.0.1", 0), _Up)
         t_up = threading.Thread(target=up_srv.serve_forever, daemon=True)
         t_up.start()
         try:
@@ -219,7 +225,7 @@ class TestReauditP0P1(unittest.TestCase):
                 # 1. Transfer-Encoding: chunked -> 411
                 import http.client
                 conn = http.client.HTTPConnection("127.0.0.1", px_srv.server_port, timeout=5)
-                conn.request("POST", "/mcp", body=b"2\r\n{}\r\n0\r\n\r\n", headers={"Transfer-Encoding": "chunked", "Content-Type": "application/json"})
+                conn.request("POST", "/mcp", body=b"2\r\n{}\r\n0\r\n\r\n", headers={"Transfer-Encoding": "chunked", "Content-Type": "application/json", "Connection": "close"})
                 resp_c = conn.getresponse()
                 self.assertEqual(resp_c.status, 411)
                 conn.close()
@@ -229,9 +235,9 @@ class TestReauditP0P1(unittest.TestCase):
                     body = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("302", body["error"]["message"])
             finally:
-                px_srv.shutdown(); px_srv.server_close()
+                px_srv.shutdown(); px_srv.server_close(); t_px.join(timeout=3)
         finally:
-            up_srv.shutdown(); up_srv.server_close()
+            up_srv.shutdown(); up_srv.server_close(); t_up.join(timeout=3)
 
     def test_04_jwk_padding_key_separation_blocked(self) -> None:
         padded_v_pub = dict(self.v_pub, kid="alias-kid", x=self.v_pub["x"] + "=")
@@ -360,11 +366,20 @@ class TestReauditP0P1(unittest.TestCase):
             self.assertFalse(out.exists())
 
             # Full OS-SEALED-01 invocation succeeds and tags OS-SEALED-01
+            w_py = p / "w.py"
+            wf = p / "w.json"
+            w_py.write_text(
+                f"import sys; from pathlib import Path; wf=Path(r'{wf}')\n"
+                "if sys.argv[1]=='read': print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
+                "else: wf.write_text(sys.stdin.read())\n",
+                encoding="utf-8",
+            )
             rc = cli.main([
                 "export-github-allowlist",
                 "--passport", str(p / "p.json"), "--jwks", str(p / "j.json"),
                 "--revocations", str(p / "rev.json"), "--enterprise-key", str(p / "ej.json"),
                 "--enterprise-approval", str(p / "ea.json"), "--revocation-state", str(p / "hwm.json"),
+                "--monotonic-state-cmd", f'"{Path(sys.executable).as_posix()}" "{w_py.as_posix()}"',
                 "--init-revocation-state", "--out", str(out),
             ])
             self.assertEqual(rc, 0)

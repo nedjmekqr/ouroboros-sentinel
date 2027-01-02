@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros-sentinel"
-version = "3.12.5"
+version = "3.12.6"
 description = "Layer-1 MCP & AI-Agent Security Verification Oracle: 17 deterministic Python/TypeScript checks, 10-tool MCP server, DSSE/ES256 Trust Passports, local zero-telemetry stdio/HTTP Rug-Pull Firewall & SARIF 2.1.0 CI Action."
 readme = "README.md"
 license = { text = "MIT" }

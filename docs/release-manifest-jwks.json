@@ -1,0 +1,14 @@
+{
+  "keys": [
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "alg": "ES256",
+      "use": "sig",
+      "kid": "ouroboros-release-manifest-2027-01",
+      "ouroboros_role": "release_manifest",
+      "x": "5_hlwUGIXDY1WfrWaFthrbU5unkRBl3iQxVRGLmEpc0",
+      "y": "bthUXcPFAaL-S84ATEEP08Wsf-VfAd0lkxG4y9pYPG4"
+    }
+  ]
+}

@@ -376,15 +376,23 @@ class TestRev14ReauditClosure(unittest.TestCase):
                 cli_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 cli_s.connect(str(sock_p))
                 try:
-                    ev_p = Path(td) / "ev.json"
+                    ev_p = Path(td) / "ev.dsse.json"
                     real_dig = "sha256:" + "1234567890abcdef" * 4
-                    ev_p.write_text(json.dumps({"oci_digest": real_dig, "peer_uid": os.geteuid()}), encoding="utf-8")
+                    ev_dsse = airgap.create_runtime_evidence_attestation(
+                        self.e_priv_jwk,
+                        oci_digest=real_dig,
+                        peer_uid=os.geteuid(),
+                        container_id="abcdef0123456789" * 2,
+                    )
+                    ev_p.write_text(json.dumps(ev_dsse), encoding="utf-8")
                     os.chmod(ev_p, 0o600)
                     proxy.verify_uds_peer_identity(
                         cli_s,
                         expected_peer_uid=os.geteuid(),
                         measured_impl={"mode": "oci_image", "oci_digest": real_dig},
                         backend_runtime_evidence=str(ev_p),
+                        enterprise_jwks=self.e_jwks,
+                        require_key_roles=True,
                         sealed=True,
                     )
                     with self.assertRaises(proxy.LockfileIntegrityError) as ctx_uid:
@@ -393,6 +401,8 @@ class TestRev14ReauditClosure(unittest.TestCase):
                             expected_peer_uid=os.geteuid() + 1,
                             measured_impl={"mode": "oci_image", "oci_digest": real_dig},
                             backend_runtime_evidence=str(ev_p),
+                            enterprise_jwks=self.e_jwks,
+                            require_key_roles=True,
                             sealed=True,
                         )
                     self.assertEqual(ctx_uid.exception.sealed_code, 14)
@@ -400,6 +410,7 @@ class TestRev14ReauditClosure(unittest.TestCase):
                     done.set()
                     cli_s.close()
                     srv.close()
+                    t.join(timeout=3)
 
     def test_p2_slot_promotion_requires_healthcheck_and_slots_vs_state_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:

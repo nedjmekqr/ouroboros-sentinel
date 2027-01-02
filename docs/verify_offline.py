@@ -55,7 +55,7 @@ import tempfile
 import time
 from typing import Any, Iterator
 
-CLIENT_VERSION = "3.12.5"
+CLIENT_VERSION = "3.12.6"
 
 try:
     from cryptography.hazmat.primitives import hashes as _crypto_hashes
@@ -1123,8 +1123,6 @@ def verify_bundle(
         freshness_policy = "sealed-72h"
         if allow_missing_revocations or allow_failed_audit:
             return (16, "SEALED_POLICY_VIOLATION: sealed profile prohibits allow_missing_revocations and allow_failed_audit", None)
-    if require_monotonic_witness and not monotonic_state_cmd:
-        return (22 if exit_profile == "sealed" else 4, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd", None)
 
     def _ret(legacy_code: int, sealed_code: int, message: str, stmt: dict[str, Any] | None) -> tuple[int, str, dict[str, Any] | None]:
         code = sealed_code if exit_profile == "sealed" else legacy_code
@@ -1236,6 +1234,8 @@ def verify_bundle(
             return _ret(7, ent_sealed, ent_err, statement)
 
     # Monotonic Revocation High-Water Mark (INV-05)
+    if require_monotonic_witness and not monotonic_state_cmd:
+        return _ret(4, 22, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd", statement)
     if exit_profile == "sealed" and revocation_state_path is None:
         return _ret(4, 22, "STATE_MISSING: sealed profile requires --revocation-state", statement)
     if revocations is not None and revocation_state_path is not None:
@@ -1348,6 +1348,12 @@ def verify_bundle(
 
     backend = "cryptography-openssl" if (_HAS_CRYPTOGRAPHY and not force_stdlib) else "python-stdlib-p256"
     if exit_profile == "sealed":
+        if monotonic_state_cmd is None:
+            return (
+                0,
+                f"VALID [OS-LOCAL-HWM-NON-SEALED] ({backend}+enterprise-cosigned+local-hwm-only, freshness={freshness_state}): {predicate.get('repository')} nonce #{nonce} verified offline",
+                statement,
+            )
         return (
             0,
             f"VALID [OS-SEALED-01] ({backend}+enterprise-cosigned, freshness={freshness_state}): {predicate.get('repository')} nonce #{nonce} verified offline",
@@ -1372,6 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM state file when absent")
     parser.add_argument("--monotonic-state-cmd", help="Optional external/TPM monotonic state command supporting 'read' and 'write'")
     parser.add_argument("--require-monotonic-witness", action="store_true", help="Fail closed (Exit 22) if --monotonic-state-cmd is omitted")
+    parser.add_argument("--allow-unwitnessed-local-hwm", action="store_true", help="Non-regulated lab override: allow --sealed without --monotonic-state-cmd (downgrades verdict banner to OS-LOCAL-HWM-NON-SEALED)")
     parser.add_argument("--require-key-roles", action="store_true", help="Require explicit ouroboros_role JWK metadata on vendor and enterprise keys")
     parser.add_argument("--rules-manifest", help="Optional path to signed rules-manifest.json to bind passport rules_manifest_digest")
     parser.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (sealed-72h, sealed exit codes, dual-trust + HWM required)")
@@ -1410,6 +1417,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.sealed:
         args.freshness_policy = "sealed-72h"
         args.exit_profile = "sealed"
+        if not args.allow_unwitnessed_local_hwm:
+            args.require_monotonic_witness = True
         if args.allow_missing_revocations or args.allow_failed_audit:
             return _emit(16, "SEALED_POLICY_VIOLATION: --sealed prohibits --allow-missing-revocations and --allow-failed-audit")
         if not (args.revocations and args.revocation_state and args.enterprise_key and args.enterprise_approval):

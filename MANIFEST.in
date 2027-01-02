@@ -1,0 +1,3 @@
+include LICENSE README.md SECURITY.md sbom.cdx.json server.json glama.json action.yml Dockerfile
+recursive-include docs *.json *.md *.py
+recursive-include deploy *.yml *.yaml *.json *.service
