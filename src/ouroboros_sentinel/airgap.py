@@ -175,8 +175,9 @@ def export_airgap_bundle(
         files["enterprise-approval.dsse.json"] = enterprise_approval_path.read_bytes()
         roles["enterprise-approval.dsse.json"] = "enterprise_approval"
     if rules_manifest_path:
-        files["rules-manifest.json"] = rules_manifest_path.read_bytes()
-        roles["rules-manifest.json"] = "rules_manifest"
+        rm_name = "rules-manifest.dsse.json" if rules_manifest_path.name.endswith(".dsse.json") else "rules-manifest.json"
+        files[rm_name] = rules_manifest_path.read_bytes()
+        roles[rm_name] = "rules_manifest"
     for art in artifacts or []:
         rel = f"artifacts/{art.name}"
         files[rel] = art.read_bytes()
@@ -331,6 +332,9 @@ def verify_airgap_bundle(
     if "passport.dsse.json" not in raw_files or "revocations.json" not in raw_files:
         return (20 if exit_profile == "sealed" else 2), "INCOMPLETE_PROVENANCE: passport.dsse.json and revocations.json required"
 
+    if "rules-manifest.json" in raw_files and "rules-manifest.dsse.json" in raw_files:
+        return (24 if exit_profile == "sealed" else 2), "ARCHIVE_SAFETY_VIOLATION: duplicate rules-manifest.json and rules-manifest.dsse.json"
+
     try:
         passport = verifier.loads_strict(raw_files["passport.dsse.json"].decode("utf-8"))
         revocations = verifier.loads_strict(raw_files["revocations.json"].decode("utf-8"))
@@ -339,11 +343,12 @@ def verify_airgap_bundle(
             if "enterprise-approval.dsse.json" in raw_files
             else None
         )
-        rules_manifest = (
-            verifier.loads_strict(raw_files["rules-manifest.json"].decode("utf-8"))
-            if "rules-manifest.json" in raw_files
-            else None
-        )
+        if "rules-manifest.dsse.json" in raw_files:
+            rules_manifest = verifier.loads_strict(raw_files["rules-manifest.dsse.json"].decode("utf-8"))
+        elif "rules-manifest.json" in raw_files:
+            rules_manifest = verifier.loads_strict(raw_files["rules-manifest.json"].decode("utf-8"))
+        else:
+            rules_manifest = None
     except Exception as exc:
         return (10 if exit_profile == "sealed" else 2), f"SCHEMA_OR_SERIALIZATION_INVALID: {exc}"
 
@@ -469,6 +474,7 @@ def _restore_active_slot_link(
 
     if previous_target is None:
         active_link.unlink()
+        verifier._fsync_parent_dir(active_link)
         return
 
     rollback_link = active_link.parent / (
@@ -477,26 +483,80 @@ def _restore_active_slot_link(
     try:
         os.symlink(previous_target, str(rollback_link), target_is_directory=True)
         os.replace(str(rollback_link), str(active_link))
+        verifier._fsync_parent_dir(active_link)
     finally:
         rollback_link.unlink(missing_ok=True)
 
 
 def _restore_state_file(state_path: Path, previous_bytes: bytes | None) -> None:
     """Restore pre-promotion state_out bytes or unlink if this was a first-time install."""
-    if previous_bytes is None:
-        state_path.unlink(missing_ok=True)
-        return
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.rb.", dir=str(state_path.parent))
-    tmp_path = Path(tmp_name)
+    verifier._restore_raw_bytes_atomic(state_path, previous_bytes)
+
+
+def _read_promotion_witness(cmd: list[str]) -> tuple[bool, dict[str, Any], str]:
+    """Read and strictly validate all 6 monotonic fields from promotion witness command."""
+    empty_w: dict[str, Any] = {
+        "promotion_sequence": 0,
+        "release_sequence": 0,
+        "approval_sequence": 0,
+        "minimum_permitted_release_sequence": 0,
+        "last_revocation_sequence": 0,
+        "used_break_glass_ids": [],
+    }
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(previous_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, state_path)
+        hw_proc = subprocess.run([*cmd, "read"], capture_output=True, text=True, timeout=15, check=False)
+    except Exception as exc:
+        return False, empty_w, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+    if hw_proc.returncode != 0:
+        return False, empty_w, f"STATE_MONOTONIC_CMD_FAILED: read exited {hw_proc.returncode}: {hw_proc.stderr.strip()}"
+    hw_out = hw_proc.stdout.strip()
+    if not hw_out:
+        return True, empty_w, "OK"
+    try:
+        if hw_out.lstrip().startswith("{"):
+            hw_obj = verifier.loads_strict(hw_out)
+            if not isinstance(hw_obj, dict):
+                return False, empty_w, "STATE_MONOTONIC_CMD_INVALID: witness JSON must be an object"
+            hw_prom = hw_obj.get("promotion_sequence", 0)
+            if type(hw_prom) is not int or hw_prom < 0:
+                return False, empty_w, "STATE_MONOTONIC_CMD_INVALID: promotion_sequence must be non-negative int"
+            if hw_prom == 0:
+                return True, empty_w, "OK"
+            for fn in ("release_sequence", "approval_sequence", "minimum_permitted_release_sequence", "last_revocation_sequence"):
+                v = hw_obj.get(fn)
+                min_v = 0 if fn == "last_revocation_sequence" else 1
+                if type(v) is not int or v < min_v:
+                    return False, empty_w, f"STATE_MONOTONIC_CMD_INVALID: witness promotion_sequence > 0 missing valid integer {fn}"
+            bg_raw = hw_obj.get("used_break_glass_ids", [])
+            if not isinstance(bg_raw, list):
+                return False, empty_w, "STATE_MONOTONIC_CMD_INVALID: used_break_glass_ids must be a list"
+            return True, {
+                "promotion_sequence": hw_prom,
+                "release_sequence": hw_obj["release_sequence"],
+                "approval_sequence": hw_obj["approval_sequence"],
+                "minimum_permitted_release_sequence": hw_obj["minimum_permitted_release_sequence"],
+                "last_revocation_sequence": hw_obj["last_revocation_sequence"],
+                "used_break_glass_ids": sorted({str(x).strip() for x in bg_raw if str(x).strip()}),
+            }, "OK"
+        hw_prom = int(hw_out)
+        if hw_prom < 0:
+            return False, empty_w, "STATE_MONOTONIC_CMD_INVALID: negative promotion_sequence"
+        if hw_prom > 0:
+            return False, empty_w, "STATE_MONOTONIC_CMD_INVALID: witness promotion_sequence > 0 must return full JSON state"
+        return True, empty_w, "OK"
+    except Exception as exc:
+        return False, empty_w, f"STATE_MONOTONIC_CMD_INVALID: {exc}"
+
+
+def _switch_active_slot_link(active_link: Path, target_slot: Path) -> None:
+    active_link.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = active_link.parent / f".{active_link.name}.tmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        os.symlink(str(target_slot), str(tmp_link), target_is_directory=True)
+        os.replace(str(tmp_link), str(active_link))
+        verifier._fsync_parent_dir(active_link)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        tmp_link.unlink(missing_ok=True)
 
 
 def verify_promotion_transition(
@@ -516,11 +576,27 @@ def verify_promotion_transition(
     slots_dir: Path | None = None,
     active_link: Path | None = None,
     healthcheck_cmd: list[str] | None = None,
+    state_only: bool = False,
+    sealed: bool = False,
 ) -> tuple[int, str]:
     """Verify Schema E monotonic promotion / anti-rollback state transition (returns §7 exit codes)."""
     now_ts = time.time() if now is None else float(now)
     if state_out_path is None:
         return 22, "STATE_MISSING: --state-out is required for durable promotion state persistence"
+    if sealed and state_only:
+        return 16, "SEALED_POLICY_VIOLATION: --state-only is prohibited under --sealed"
+    if sealed and (slots_dir is None or active_link is None or not healthcheck_cmd):
+        return 16, "SEALED_POLICY_VIOLATION: --sealed promotion requires --slots-dir, --active-link, and --healthcheck-cmd"
+    if slots_dir is not None or active_link is not None:
+        if state_only:
+            return 10, "SCHEMA_OR_SERIALIZATION_INVALID: --state-only cannot be combined with --slots-dir or --active-link"
+        if (slots_dir is not None) != (active_link is not None):
+            return 10, "SCHEMA_OR_SERIALIZATION_INVALID: --slots-dir and --active-link must be provided together"
+        if not healthcheck_cmd:
+            return 16, "SEALED_POLICY_VIOLATION: A/B slot promotion requires --healthcheck-cmd"
+    elif healthcheck_cmd:
+        return 10, "SCHEMA_OR_SERIALIZATION_INVALID: --healthcheck-cmd requires --slots-dir and --active-link"
+
     if require_monotonic_witness and not monotonic_state_cmd:
         return 22, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd"
     if enterprise_jwks is None or candidate_envelope is None:
@@ -612,64 +688,108 @@ def verify_promotion_transition(
         if not disk_used_bg_ids.issubset(cur_bg_check):
             return 25, "RECOVERY_AUTH_INVALID: --current dropped historical used_break_glass_ids recorded in --state-out"
 
+    txn_path = Path(f"{state_out_path}.txn.json")
+    rec_path = Path(f"{state_out_path}.recovery_required.json")
+    if rec_path.exists() or txn_path.exists():
+        if not monotonic_state_cmd:
+            return 22, "OS_WITNESS_RECOVERY_REQUIRED: pending promotion witness transaction requires --monotonic-state-cmd to reconcile"
+        j_src = rec_path if rec_path.exists() else txn_path
+        try:
+            j_doc = verifier.loads_strict(j_src.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return 22, f"OS_WITNESS_RECOVERY_REQUIRED: unreadable promotion witness journal ({exc})"
+        rj_ok, rj_state, rj_err = _read_promotion_witness(monotonic_state_cmd)
+        if not rj_ok:
+            verifier.atomic_write_json(rec_path, j_doc)
+            return 22, f"OS_WITNESS_RECOVERY_REQUIRED: {rj_err}"
+        if rj_state == j_doc.get("candidate_witness"):
+            verifier.atomic_write_json(state_out_path, j_doc["candidate_envelope"])
+            if j_doc.get("active_link") and j_doc.get("target_slot"):
+                _switch_active_slot_link(Path(j_doc["active_link"]), Path(j_doc["target_slot"]))
+        elif rj_state == j_doc.get("pre_witness"):
+            prev_b64 = j_doc.get("prev_state_b64")
+            _restore_state_file(state_out_path, base64.b64decode(prev_b64) if isinstance(prev_b64, str) else None)
+            if j_doc.get("active_link") and j_doc.get("target_slot"):
+                al = Path(j_doc["active_link"])
+                ts_p = Path(j_doc["target_slot"])
+                if al.is_symlink() and os.readlink(al) == str(ts_p):
+                    _restore_active_slot_link(al, installed_target=ts_p, previous_target=j_doc.get("prev_link_target"))
+        else:
+            verifier.atomic_write_json(rec_path, j_doc)
+            return 22, "OS_WITNESS_RECOVERY_REQUIRED: promotion witness matches neither pre-state nor candidate"
+        txn_path.unlink(missing_ok=True)
+        rec_path.unlink(missing_ok=True)
+        verifier._fsync_parent_dir(state_out_path)
+
+    hw_state: dict[str, Any] = {
+        "promotion_sequence": 0,
+        "release_sequence": 0,
+        "approval_sequence": 0,
+        "minimum_permitted_release_sequence": 0,
+        "last_revocation_sequence": 0,
+        "used_break_glass_ids": [],
+    }
     hw_used_bg_ids: set[str] = set()
     if monotonic_state_cmd:
-        try:
-            hw_proc = subprocess.run([*monotonic_state_cmd, "read"], capture_output=True, text=True, timeout=15, check=False)
-        except Exception as exc:
-            return 22, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
-        if hw_proc.returncode != 0:
-            return 22, f"STATE_MONOTONIC_CMD_FAILED: read exited {hw_proc.returncode}: {hw_proc.stderr.strip()}"
-        hw_out = hw_proc.stdout.strip()
-        if hw_out:
-            try:
-                if hw_out.lstrip().startswith("{"):
-                    hw_obj = verifier.loads_strict(hw_out)
-                    hw_prom = int(hw_obj.get("promotion_sequence") or 0)
-                    hw_rev = int(hw_obj.get("last_revocation_sequence") or 0)
-                    hw_used_bg_ids = {str(x).strip() for x in (hw_obj.get("used_break_glass_ids") or []) if str(x).strip()}
-                else:
-                    hw_prom = int(hw_out)
-                    hw_rev = 0
-            except Exception as exc:
-                return 22, f"STATE_MONOTONIC_CMD_INVALID: {exc}"
-            if init_promotion and hw_prom > 0:
-                return 15, f"ANTI_ROLLBACK_VIOLATION: monotonic witness already at promotion_sequence={hw_prom} on --init-promotion"
-            if cand["promotion_sequence"] <= hw_prom or cand["last_revocation_sequence"] < hw_rev:
-                return 15, f"ANTI_ROLLBACK_VIOLATION: candidate (prom={cand['promotion_sequence']}, rev={cand['last_revocation_sequence']}) behind monotonic witness (prom={hw_prom}, rev={hw_rev})"
+        hw_ok, hw_state, hw_err = _read_promotion_witness(monotonic_state_cmd)
+        if not hw_ok:
+            return 22, hw_err
+        hw_prom = int(hw_state["promotion_sequence"])
+        hw_rel = int(hw_state["release_sequence"])
+        hw_app = int(hw_state["approval_sequence"])
+        hw_min_rel = int(hw_state["minimum_permitted_release_sequence"])
+        hw_rev = int(hw_state["last_revocation_sequence"])
+        hw_used_bg_ids = set(hw_state["used_break_glass_ids"])
+        if init_promotion and hw_prom > 0:
+            return 15, f"ANTI_ROLLBACK_VIOLATION: monotonic witness already at promotion_sequence={hw_prom} on --init-promotion"
+        if hw_prom > 0:
+            if cur is not None:
+                if int(cur["promotion_sequence"]) < hw_prom:
+                    return 15, f"HWM_STATE_RESTORE_DETECTED: local promotion_sequence={cur['promotion_sequence']} behind monotonic witness {hw_prom}"
+                if int(cur["promotion_sequence"]) == hw_prom and (
+                    int(cur["release_sequence"]) != hw_rel
+                    or int(cur["approval_sequence"]) != hw_app
+                    or int(cur["minimum_permitted_release_sequence"]) != hw_min_rel
+                    or int(cur["last_revocation_sequence"]) != hw_rev
+                ):
+                    return 15, f"WITNESS_EQUIVOCATION: local state at promotion_sequence={hw_prom} diverges from monotonic witness"
+            if cand["promotion_sequence"] <= hw_prom or cand["approval_sequence"] <= hw_app or cand["last_revocation_sequence"] < hw_rev:
+                return 15, f"ANTI_ROLLBACK_VIOLATION: candidate (prom={cand['promotion_sequence']}, app={cand['approval_sequence']}, rev={cand['last_revocation_sequence']}) behind monotonic witness (prom={hw_prom}, app={hw_app}, rev={hw_rev})"
+    else:
+        hw_prom = hw_rel = hw_app = hw_min_rel = hw_rev = 0
 
     bg = cand.get("break_glass") or {}
     is_break_glass = bool(isinstance(bg, dict) and bg.get("used"))
-    if cur is None and is_break_glass:
+    if cur is None and hw_prom == 0 and is_break_glass:
         return 25, "RECOVERY_AUTH_INVALID: break-glass downgrade not permitted on --init-promotion"
 
     new_used_bg_ids = set(disk_used_bg_ids) | set(hw_used_bg_ids)
-    if cur is not None:
-        int_fields = (
-            ("promotion_sequence", cand.get("promotion_sequence"), cur.get("promotion_sequence")),
-            ("release_sequence", cand.get("release_sequence"), cur.get("release_sequence")),
-            ("minimum_permitted_release_sequence", cand.get("minimum_permitted_release_sequence"), cur.get("minimum_permitted_release_sequence")),
-            ("approval_sequence", cand.get("approval_sequence"), cur.get("approval_sequence")),
-            ("last_revocation_sequence", cand.get("last_revocation_sequence"), cur.get("last_revocation_sequence")),
-        )
-        for fname, cv, ov in int_fields:
-            if type(cv) is not int or type(ov) is not int:
+    if cur is not None or hw_prom > 0:
+        for fname in ("promotion_sequence", "release_sequence", "minimum_permitted_release_sequence", "approval_sequence", "last_revocation_sequence"):
+            if type(cand.get(fname)) is not int:
+                return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: {fname} must be a strict integer"
+            if cur is not None and type(cur.get(fname)) is not int:
                 return 10, f"SCHEMA_OR_SERIALIZATION_INVALID: {fname} must be a strict integer"
 
         c_prom = cand["promotion_sequence"]
-        o_prom = cur["promotion_sequence"]
+        o_prom = max(int(cur["promotion_sequence"]) if cur is not None else 0, hw_prom)
         c_rel = cand["release_sequence"]
-        o_rel = cur["release_sequence"]
+        o_rel = max(int(cur["release_sequence"]) if cur is not None else 0, hw_rel)
         c_min_rel = cand["minimum_permitted_release_sequence"]
-        o_min_rel = cur["minimum_permitted_release_sequence"]
+        o_min_rel = max(int(cur["minimum_permitted_release_sequence"]) if cur is not None else 0, hw_min_rel)
         c_app = cand["approval_sequence"]
-        o_app = cur["approval_sequence"]
+        o_app = max(int(cur["approval_sequence"]) if cur is not None else 0, hw_app)
         c_rev = cand["last_revocation_sequence"]
-        o_rev = cur["last_revocation_sequence"]
-        used_bg_ids = {str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()} | set(disk_used_bg_ids) | set(hw_used_bg_ids)
-        cur_bg = cur.get("break_glass")
-        if isinstance(cur_bg, dict) and cur_bg.get("used") and cur_bg.get("authorization_id"):
-            used_bg_ids.add(str(cur_bg["authorization_id"]).strip())
+        o_rev = max(int(cur["last_revocation_sequence"]) if cur is not None else 0, hw_rev)
+        used_bg_ids = (
+            ({str(x).strip() for x in (cur.get("used_break_glass_ids") or []) if str(x).strip()} if cur is not None else set())
+            | set(disk_used_bg_ids)
+            | set(hw_used_bg_ids)
+        )
+        if cur is not None:
+            cur_bg = cur.get("break_glass")
+            if isinstance(cur_bg, dict) and cur_bg.get("used") and cur_bg.get("authorization_id"):
+                used_bg_ids.add(str(cur_bg["authorization_id"]).strip())
 
         if c_prom <= o_prom:
             return 15, f"ANTI_ROLLBACK_VIOLATION: promotion_sequence {c_prom} <= {o_prom}"
@@ -751,81 +871,54 @@ def verify_promotion_transition(
     # Pre-commit validation: verify active_link is symlink or absent before mutating anything
     prev_link_target: str | None = None
     switched_link = False
-    if target_slot is not None and active_link is not None:
-        try:
-            if active_link.is_symlink():
-                prev_link_target = os.readlink(active_link)
-            elif os.path.lexists(active_link):
-                return 22, f"SLOT_SWITCH_FAILED: active-link path exists but is not a symlink ({active_link})"
+    cand_witness_payload = {
+        "promotion_sequence": cand["promotion_sequence"],
+        "release_sequence": cand["release_sequence"],
+        "approval_sequence": cand["approval_sequence"],
+        "minimum_permitted_release_sequence": cand["minimum_permitted_release_sequence"],
+        "last_revocation_sequence": cand["last_revocation_sequence"],
+        "used_break_glass_ids": sorted(new_used_bg_ids),
+    }
 
-            active_link.parent.mkdir(parents=True, exist_ok=True)
-            tmp_link = active_link.parent / (
-                f".{active_link.name}.tmp.{os.getpid()}.{time.time_ns()}"
-            )
+    with verifier._exclusive_state_lock(state_out_path):
+        if target_slot is not None and active_link is not None:
             try:
-                os.symlink(str(target_slot), str(tmp_link), target_is_directory=True)
-                os.replace(str(tmp_link), str(active_link))
+                if active_link.is_symlink():
+                    prev_link_target = os.readlink(active_link)
+                elif os.path.lexists(active_link):
+                    return 22, f"SLOT_SWITCH_FAILED: active-link path exists but is not a symlink ({active_link})"
+                _switch_active_slot_link(active_link, target_slot)
                 switched_link = True
-            finally:
-                tmp_link.unlink(missing_ok=True)
-        except Exception as exc:
-            return 22, f"SLOT_SWITCH_FAILED: {exc}"
+            except Exception as exc:
+                return 22, f"SLOT_SWITCH_FAILED: {exc}"
 
-    try:
-        verifier.atomic_write_json(state_out_path, candidate_envelope)
-    except Exception as exc:
-        rollback_error: str | None = None
-        if switched_link and active_link is not None and target_slot is not None:
+        txn_doc = {
+            "schema": "ouroboros.promotion_txn.v1",
+            "pre_witness": hw_state,
+            "candidate_witness": cand_witness_payload,
+            "prev_state_b64": base64.b64encode(prev_state_bytes).decode("ascii") if prev_state_bytes is not None else None,
+            "candidate_envelope": candidate_envelope,
+            "active_link": str(active_link) if active_link is not None else None,
+            "target_slot": str(target_slot) if target_slot is not None else None,
+            "prev_link_target": prev_link_target,
+        }
+        if monotonic_state_cmd:
             try:
-                _restore_active_slot_link(
-                    active_link,
-                    installed_target=target_slot,
-                    previous_target=prev_link_target,
-                )
-            except Exception as rollback_exc:
-                rollback_error = str(rollback_exc)
-        if rollback_error is not None:
-            return 22, (
-                f"STATE_PERSISTENCE_FAILED: {exc}; "
-                f"ACTIVE_LINK_ROLLBACK_FAILED: {rollback_error}"
-            )
-        if switched_link:
-            return 22, f"STATE_PERSISTENCE_FAILED: {exc}; active slot restored"
-        return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
+                verifier.atomic_write_json(txn_path, txn_doc)
+            except Exception as exc:
+                if switched_link and active_link is not None and target_slot is not None:
+                    try:
+                        _restore_active_slot_link(active_link, installed_target=target_slot, previous_target=prev_link_target)
+                    except Exception:
+                        pass
+                return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
 
-    if monotonic_state_cmd:
-        witness_err: str | None = None
         try:
-            hw_w = subprocess.run(
-                [*monotonic_state_cmd, "write"],
-                input=json.dumps(
-                    {
-                        "promotion_sequence": cand["promotion_sequence"],
-                        "release_sequence": cand["release_sequence"],
-                        "approval_sequence": cand["approval_sequence"],
-                        "minimum_permitted_release_sequence": cand["minimum_permitted_release_sequence"],
-                        "last_revocation_sequence": cand["last_revocation_sequence"],
-                        "used_break_glass_ids": sorted(new_used_bg_ids),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if hw_w.returncode != 0:
-                witness_err = f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
+            verifier.atomic_write_json(state_out_path, candidate_envelope)
         except Exception as exc:
-            witness_err = f"STATE_MONOTONIC_CMD_FAILED: {exc}"
-
-        if witness_err is not None:
-            rb_errs: list[str] = []
-            try:
-                _restore_state_file(state_out_path, prev_state_bytes)
-            except Exception as state_rb_exc:
-                rb_errs.append(f"STATE_ROLLBACK_FAILED: {state_rb_exc}")
+            txn_path.unlink(missing_ok=True)
+            verifier._fsync_parent_dir(state_out_path)
+            rollback_error: str | None = None
             if switched_link and active_link is not None and target_slot is not None:
                 try:
                     _restore_active_slot_link(
@@ -833,10 +926,69 @@ def verify_promotion_transition(
                         installed_target=target_slot,
                         previous_target=prev_link_target,
                     )
-                except Exception as link_rb_exc:
-                    rb_errs.append(f"ACTIVE_LINK_ROLLBACK_FAILED: {link_rb_exc}")
-            if rb_errs:
-                return 22, f"{witness_err}; {'; '.join(rb_errs)}"
-            return 22, f"{witness_err}; active slot and state_out restored"
+                except Exception as rollback_exc:
+                    rollback_error = str(rollback_exc)
+            if rollback_error is not None:
+                return 22, (
+                    f"STATE_PERSISTENCE_FAILED: {exc}; "
+                    f"ACTIVE_LINK_ROLLBACK_FAILED: {rollback_error}"
+                )
+            if switched_link:
+                return 22, f"STATE_PERSISTENCE_FAILED: {exc}; active slot restored"
+            return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
 
-    return 0, f"PROMOTION_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"
+        if monotonic_state_cmd:
+            witness_err: str | None = None
+            try:
+                hw_w = subprocess.run(
+                    [*monotonic_state_cmd, "write"],
+                    input=json.dumps(cand_witness_payload, sort_keys=True, separators=(",", ":")),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if hw_w.returncode != 0:
+                    witness_err = f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
+            except Exception as exc:
+                witness_err = f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+
+            r_ok, r_state, r_err = _read_promotion_witness(monotonic_state_cmd)
+            if r_ok and r_state == cand_witness_payload:
+                txn_path.unlink(missing_ok=True)
+                verifier._fsync_parent_dir(state_out_path)
+            elif (witness_err is not None) and r_ok and r_state == hw_state:
+                rb_errs: list[str] = []
+                try:
+                    _restore_state_file(state_out_path, prev_state_bytes)
+                except Exception as state_rb_exc:
+                    rb_errs.append(f"STATE_ROLLBACK_FAILED: {state_rb_exc}")
+                if switched_link and active_link is not None and target_slot is not None:
+                    try:
+                        _restore_active_slot_link(
+                            active_link,
+                            installed_target=target_slot,
+                            previous_target=prev_link_target,
+                        )
+                    except Exception as link_rb_exc:
+                        rb_errs.append(f"ACTIVE_LINK_ROLLBACK_FAILED: {link_rb_exc}")
+                txn_path.unlink(missing_ok=True)
+                verifier._fsync_parent_dir(state_out_path)
+                if rb_errs:
+                    return 22, f"{witness_err}; {'; '.join(rb_errs)}"
+                return 22, f"{witness_err}; active slot and state_out restored"
+            else:
+                try:
+                    verifier.atomic_write_json(rec_path, txn_doc)
+                    txn_path.unlink(missing_ok=True)
+                    verifier._fsync_parent_dir(state_out_path)
+                except Exception as rec_exc:
+                    return 22, f"OS_WITNESS_RECOVERY_REQUIRED: witness state ambiguous and journal write failed ({rec_exc})"
+                return 22, (
+                    f"OS_WITNESS_RECOVERY_REQUIRED: promotion witness write/read ambiguous "
+                    f"(write_err={witness_err}, read_ok={r_ok}, read_err={r_err})"
+                )
+
+    if switched_link:
+        return 0, f"PROMOTION_SLOT_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"
+    return 0, f"PROMOTION_STATE_ONLY_VERIFIED [NO_SLOT_SWITCH]: target_slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"

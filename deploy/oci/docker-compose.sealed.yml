@@ -1,8 +1,6 @@
 services:
   ouroboros-proxy:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
+    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
     user: "10040:10040"
     network_mode: "none"
     read_only: true
@@ -22,6 +20,14 @@ services:
       - --lock
       - /etc/ouroboros/mcp-lock.json
       - --sealed
+      - --require-key-roles
+      - --require-monotonic-witness
+      - --monotonic-state-cmd
+      - /usr/local/bin/ouroboros-tpm-witness
+      - --expected-peer-uid
+      - "10041"
+      - --backend-runtime-evidence
+      - /run/ouroboros-evidence/backend-oci.json
       - --require-dsse
       - /var/lib/ouroboros/trust/passport.dsse.json
       - --jwks
@@ -37,20 +43,19 @@ services:
       - --quarantine-state
       - /var/lib/ouroboros/state/quarantine-state.json
       - --pin-target
-      # EXAMPLE PLACEHOLDER DIGEST — replace with your actual verified OCI image manifest sha256
-      - oci_image:registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:PENDING_GHCR_DIGEST
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
       - ./trust:/var/lib/ouroboros/trust:ro
       - ./state:/var/lib/ouroboros/state:rw
+      - ./evidence:/run/ouroboros-evidence:ro
       - ./mcp-lock.json:/etc/ouroboros/mcp-lock.json:ro
       - ./proxy-sock:/run/ouroboros:rw
       - mcp-uds:/run/mcp
 
   mcp-backend:
-    # EXAMPLE PLACEHOLDER DIGEST — replace with your verified OCI image digest matching --pin-target above
-    image: registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
     user: "10041:10041"
     network_mode: "none"
     read_only: true

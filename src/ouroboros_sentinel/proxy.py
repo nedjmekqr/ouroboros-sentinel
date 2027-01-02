@@ -34,6 +34,7 @@ import shutil
 import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -175,6 +176,21 @@ def _is_junction(p: Path) -> bool:
     return False
 
 
+def _validate_relative_symlink_target(raw_link: str, ctx: Any) -> str:
+    """Reject absolute, drive-prefixed, UNC, or control-character symlink targets."""
+    norm = unicodedata.normalize("NFC", str(raw_link or "").replace("\\", "/"))
+    if (
+        not norm
+        or os.path.isabs(raw_link)
+        or norm.startswith("/")
+        or norm.startswith("//")
+        or re.match(r"^[A-Za-z]:", norm)
+        or any(ch in norm for ch in ("\x00", "\n", "\r"))
+    ):
+        raise LockfileIntegrityError(f"Absolute/malformed symlink rejected: {ctx} -> {raw_link!r}", sealed_code=14)
+    return norm
+
+
 def _verify_inert_git_dir(git_dir: Path) -> None:
     """In --sealed mode, ensure .git contains only inert git metadata and no symlinks/scripts."""
     for dp_str, dnames, fnames in os.walk(git_dir, followlinks=False):
@@ -229,9 +245,7 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
                 rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
                 if any(ch in rel for ch in ("\x00", "\n", "\r")):
                     raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
-                link_tgt = unicodedata.normalize("NFC", os.readlink(cand).replace("\\", "/"))
-                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                link_tgt = _validate_relative_symlink_target(os.readlink(cand), cand)
                 lbytes = link_tgt.encode("utf-8")
                 records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
                 continue
@@ -258,9 +272,7 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
                     raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
                 if any(ch in rel for ch in ("\x00", "\n", "\r")):
                     raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
-                link_tgt = unicodedata.normalize("NFC", os.readlink(fp).replace("\\", "/"))
-                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                link_tgt = _validate_relative_symlink_target(os.readlink(fp), fp)
                 lbytes = link_tgt.encode("utf-8")
                 records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
                 continue
@@ -276,120 +288,250 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
+def _fsync_dir_path(path: Path) -> None:
+    verifier._fsync_parent_dir(path / ".keep")
+
+
 def stage_and_verify_directory_tree(
     src_root: Path,
     staged_root: Path,
     expected_tree_sha256: str,
 ) -> Tuple[bool, List[Path]]:
-    """Single-pass O_NOFOLLOW read + SHA-256 measurement + sealed staging for directory_tree."""
+    """Single-pass dir_fd/O_NOFOLLOW read + SHA-256 measurement + isolated sealed staging."""
     root_res = src_root.resolve()
     if not root_res.is_dir():
         raise LockfileIntegrityError(f"Pinned tree root is not a directory: {src_root}", sealed_code=14)
     staged_root.mkdir(parents=True, exist_ok=True)
+    staged_root_res = staged_root.resolve()
 
     records: List[str] = []
     has_native_ext = False
     staged_dirs: List[Path] = [staged_root]
+    staged_links: List[Path] = []
 
-    for dirpath, dirnames, filenames in os.walk(root_res, topdown=True, followlinks=False):
-        dp = Path(dirpath)
-        rel_dir = dp.relative_to(root_res)
-        kept_dirs: List[str] = []
-        for d in sorted(dirnames):
-            cand = dp / d
-            if _is_junction(cand):
-                raise LockfileIntegrityError(f"Junction point rejected in measured tree: {cand}", sealed_code=14)
-            if d in _IGNORED_TREE_DIRS:
+    use_fwalk = (
+        os.name != "nt"
+        and hasattr(os, "fwalk")
+        and {os.open, os.lstat, os.readlink}.issubset(getattr(os, "supports_dir_fd", set()))
+    )
+
+    if use_fwalk:
+        dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+        root_fd = os.open(str(root_res), dir_flags)
+        try:
+            rst = os.fstat(root_fd)
+            if not stat.S_ISDIR(rst.st_mode):
+                raise LockfileIntegrityError(f"Pinned tree root is not a directory: {src_root}", sealed_code=14)
+            fwalk_fn = getattr(os, "fwalk")
+            for dirpath, dirnames, filenames, dfd in fwalk_fn(".", topdown=True, follow_symlinks=False, dir_fd=root_fd):
+                rel_dir = Path(dirpath) if dirpath != "." else Path(".")
+                kept_dirs: List[str] = []
+                for d in sorted(dirnames):
+                    rel_sub = (rel_dir / d) if rel_dir != Path(".") else Path(d)
+                    sub_dst = staged_root / rel_sub
+                    st_d = os.lstat(d, dir_fd=dfd)
+                    if d in _IGNORED_TREE_DIRS:
+                        if stat.S_ISLNK(st_d.st_mode):
+                            raise LockfileIntegrityError(f"Symlink masquerading as ignored dir rejected: {rel_sub}", sealed_code=14)
+                        if d == "__pycache__":
+                            raise LockfileIntegrityError(f"Sealed mode rejected pre-existing bytecode directory: {rel_sub}", sealed_code=14)
+                        if d == ".git":
+                            _verify_inert_git_dir(root_res / rel_sub)
+                        continue
+                    if stat.S_ISLNK(st_d.st_mode):
+                        cand = root_res / rel_sub
+                        try:
+                            target_res = cand.resolve(strict=True)
+                            rel_target = target_res.relative_to(root_res)
+                        except Exception as exc:
+                            raise LockfileIntegrityError(f"Escaping directory symlink rejected: {rel_sub} ({exc})", sealed_code=14) from exc
+                        if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                            raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {rel_sub}", sealed_code=14)
+                        rel = unicodedata.normalize("NFC", rel_sub.as_posix())
+                        if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                            raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                        raw_link = os.readlink(d, dir_fd=dfd)
+                        link_tgt = _validate_relative_symlink_target(raw_link, rel_sub)
+                        lbytes = link_tgt.encode("utf-8")
+                        records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                        os.symlink(raw_link, sub_dst, target_is_directory=True)
+                        staged_links.append(sub_dst)
+                        continue
+                    sub_dst.mkdir(parents=True, exist_ok=True)
+                    staged_dirs.append(sub_dst)
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+
+                for fn in sorted(filenames):
+                    if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
+                        if fn.endswith((".pyc", ".pyo")):
+                            raise LockfileIntegrityError(f"Sealed mode rejected bytecode file: {rel_dir / fn}", sealed_code=14)
+                        continue
+                    rel_fp = (rel_dir / fn) if rel_dir != Path(".") else Path(fn)
+                    dst_fp = staged_root / rel_fp
+                    if dst_fp.suffix.lower() in (".so", ".pyd", ".dylib"):
+                        has_native_ext = True
+                    rel = unicodedata.normalize("NFC", rel_fp.as_posix())
+                    st = os.lstat(fn, dir_fd=dfd)
+                    if stat.S_ISLNK(st.st_mode):
+                        fp = root_res / rel_fp
+                        try:
+                            target_res = fp.resolve(strict=True)
+                            rel_target = target_res.relative_to(root_res)
+                        except Exception as exc:
+                            raise LockfileIntegrityError(f"Escaping file symlink rejected: {rel_fp} ({exc})", sealed_code=14) from exc
+                        if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                            raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {rel_fp}", sealed_code=14)
+                        if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                            raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                        raw_link = os.readlink(fn, dir_fd=dfd)
+                        link_tgt = _validate_relative_symlink_target(raw_link, rel_fp)
+                        lbytes = link_tgt.encode("utf-8")
+                        records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                        os.symlink(raw_link, dst_fp)
+                        staged_links.append(dst_fp)
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        raise LockfileIntegrityError(f"Non-regular file in sealed tree: {rel_fp}", sealed_code=14)
+                    if st.st_mode & 0o6000:
+                        raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {rel_fp}", sealed_code=14)
+
+                    s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                    sfd = os.open(fn, s_flags, dir_fd=dfd)
+                    try:
+                        fst_s = os.fstat(sfd)
+                        if not stat.S_ISREG(fst_s.st_mode):
+                            raise LockfileIntegrityError(f"Non-regular file in sealed tree: {rel_fp}", sealed_code=14)
+                        if fst_s.st_mode & 0o6000:
+                            raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {rel_fp}", sealed_code=14)
+                        h_file = hashlib.sha256()
+                        total_bytes = 0
+                        with dst_fp.open("wb") as out_fh:
+                            while True:
+                                chunk = os.read(sfd, 65536)
+                                if not chunk:
+                                    break
+                                h_file.update(chunk)
+                                total_bytes += len(chunk)
+                                out_fh.write(chunk)
+                            out_fh.flush()
+                            os.fsync(out_fh.fileno())
+                    finally:
+                        os.close(sfd)
+                    os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
+                    records.append(f"{rel}\x00F\x000000\x00{total_bytes}\x00{h_file.hexdigest()}")
+        finally:
+            os.close(root_fd)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root_res, topdown=True, followlinks=False):
+            dp = Path(dirpath)
+            rel_dir = dp.relative_to(root_res)
+            kept_dirs = []
+            for d in sorted(dirnames):
+                cand = dp / d
+                if _is_junction(cand):
+                    raise LockfileIntegrityError(f"Junction point rejected in measured tree: {cand}", sealed_code=14)
+                if d in _IGNORED_TREE_DIRS:
+                    if cand.is_symlink():
+                        raise LockfileIntegrityError(f"Symlink masquerading as ignored dir rejected: {cand}", sealed_code=14)
+                    if d == "__pycache__":
+                        raise LockfileIntegrityError(f"Sealed mode rejected pre-existing bytecode directory: {cand}", sealed_code=14)
+                    if d == ".git":
+                        _verify_inert_git_dir(cand)
+                    continue
+                sub_dst = staged_root / rel_dir / d
                 if cand.is_symlink():
-                    raise LockfileIntegrityError(f"Symlink masquerading as ignored dir rejected: {cand}", sealed_code=14)
-                if d == "__pycache__":
-                    raise LockfileIntegrityError(f"Sealed mode rejected pre-existing bytecode directory: {cand}", sealed_code=14)
-                if d == ".git":
-                    _verify_inert_git_dir(cand)
-                continue
-            sub_dst = staged_root / rel_dir / d
-            if cand.is_symlink():
-                try:
-                    target_res = cand.resolve(strict=True)
-                    rel_target = target_res.relative_to(root_res)
-                except Exception as exc:
-                    raise LockfileIntegrityError(f"Escaping directory symlink rejected: {cand} ({exc})", sealed_code=14) from exc
-                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
-                    raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {cand}", sealed_code=14)
-                rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
-                if any(ch in rel for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
-                raw_link = os.readlink(cand)
-                link_tgt = unicodedata.normalize("NFC", raw_link.replace("\\", "/"))
-                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
-                lbytes = link_tgt.encode("utf-8")
-                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
-                os.symlink(raw_link, sub_dst, target_is_directory=True)
-                continue
-            sub_dst.mkdir(parents=True, exist_ok=True)
-            staged_dirs.append(sub_dst)
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
+                    try:
+                        target_res = cand.resolve(strict=True)
+                        rel_target = target_res.relative_to(root_res)
+                    except Exception as exc:
+                        raise LockfileIntegrityError(f"Escaping directory symlink rejected: {cand} ({exc})", sealed_code=14) from exc
+                    if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                        raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {cand}", sealed_code=14)
+                    rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
+                    if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                        raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                    raw_link = os.readlink(cand)
+                    link_tgt = _validate_relative_symlink_target(raw_link, cand)
+                    lbytes = link_tgt.encode("utf-8")
+                    records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                    os.symlink(raw_link, sub_dst, target_is_directory=True)
+                    staged_links.append(sub_dst)
+                    continue
+                sub_dst.mkdir(parents=True, exist_ok=True)
+                staged_dirs.append(sub_dst)
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
 
-        for fn in sorted(filenames):
-            if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
-                if fn.endswith((".pyc", ".pyo")):
-                    raise LockfileIntegrityError(f"Sealed mode rejected bytecode file: {dp / fn}", sealed_code=14)
-                continue
-            fp = dp / fn
-            dst_fp = staged_root / rel_dir / fn
-            if fp.suffix.lower() in (".so", ".pyd", ".dylib"):
-                has_native_ext = True
-            rel = unicodedata.normalize("NFC", fp.relative_to(root_res).as_posix())
-            st = os.lstat(fp)
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    target_res = fp.resolve(strict=True)
-                    rel_target = target_res.relative_to(root_res)
-                except Exception as exc:
-                    raise LockfileIntegrityError(f"Escaping file symlink rejected: {fp} ({exc})", sealed_code=14) from exc
-                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
-                    raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
-                if any(ch in rel for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
-                raw_link = os.readlink(fp)
-                link_tgt = unicodedata.normalize("NFC", raw_link.replace("\\", "/"))
-                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
-                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
-                lbytes = link_tgt.encode("utf-8")
-                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
-                os.symlink(raw_link, dst_fp)
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
-            if st.st_mode & 0o6000:
-                raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {fp}", sealed_code=14)
-
-            s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-            sfd = os.open(str(fp), s_flags)
-            try:
-                fst_s = os.fstat(sfd)
-                if not stat.S_ISREG(fst_s.st_mode):
+            for fn in sorted(filenames):
+                if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
+                    if fn.endswith((".pyc", ".pyo")):
+                        raise LockfileIntegrityError(f"Sealed mode rejected bytecode file: {dp / fn}", sealed_code=14)
+                    continue
+                fp = dp / fn
+                dst_fp = staged_root / rel_dir / fn
+                if fp.suffix.lower() in (".so", ".pyd", ".dylib"):
+                    has_native_ext = True
+                rel = unicodedata.normalize("NFC", fp.relative_to(root_res).as_posix())
+                st = os.lstat(fp)
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        target_res = fp.resolve(strict=True)
+                        rel_target = target_res.relative_to(root_res)
+                    except Exception as exc:
+                        raise LockfileIntegrityError(f"Escaping file symlink rejected: {fp} ({exc})", sealed_code=14) from exc
+                    if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                        raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
+                    if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                        raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                    raw_link = os.readlink(fp)
+                    link_tgt = _validate_relative_symlink_target(raw_link, fp)
+                    lbytes = link_tgt.encode("utf-8")
+                    records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                    os.symlink(raw_link, dst_fp)
+                    staged_links.append(dst_fp)
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
-                if fst_s.st_mode & 0o6000:
+                if st.st_mode & 0o6000:
                     raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {fp}", sealed_code=14)
-                h_file = hashlib.sha256()
-                total_bytes = 0
-                with dst_fp.open("wb") as out_fh:
-                    while True:
-                        chunk = os.read(sfd, 65536)
-                        if not chunk:
-                            break
-                        h_file.update(chunk)
-                        total_bytes += len(chunk)
-                        out_fh.write(chunk)
-                    out_fh.flush()
-                    os.fsync(out_fh.fileno())
-            finally:
-                os.close(sfd)
-            os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
-            records.append(f"{rel}\x00F\x000000\x00{total_bytes}\x00{h_file.hexdigest()}")
+
+                s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                sfd = os.open(str(fp), s_flags)
+                try:
+                    fst_s = os.fstat(sfd)
+                    if not stat.S_ISREG(fst_s.st_mode):
+                        raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
+                    if fst_s.st_mode & 0o6000:
+                        raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {fp}", sealed_code=14)
+                    h_file = hashlib.sha256()
+                    total_bytes = 0
+                    with dst_fp.open("wb") as out_fh:
+                        while True:
+                            chunk = os.read(sfd, 65536)
+                            if not chunk:
+                                break
+                            h_file.update(chunk)
+                            total_bytes += len(chunk)
+                            out_fh.write(chunk)
+                        out_fh.flush()
+                        os.fsync(out_fh.fileno())
+                finally:
+                    os.close(sfd)
+                os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
+                records.append(f"{rel}\x00F\x000000\x00{total_bytes}\x00{h_file.hexdigest()}")
+
+    for lnk in staged_links:
+        try:
+            tgt_res = lnk.resolve(strict=True)
+            rel_t = tgt_res.relative_to(staged_root_res)
+        except Exception as exc:
+            raise LockfileIntegrityError(f"Staged symlink escaped staging root: {lnk} ({exc})", sealed_code=14) from exc
+        if any(part in _IGNORED_TREE_DIRS for part in rel_t.parts):
+            raise LockfileIntegrityError(f"Staged symlink targeted ignored dir: {lnk}", sealed_code=14)
+
+    for sd in reversed(staged_dirs):
+        _fsync_dir_path(sd)
 
     records.sort()
     single_pass_digest = "sha256:" + hashlib.sha256(("ouroboros-tree-v1\x00" + "\n".join(records)).encode("utf-8")).hexdigest()
@@ -570,6 +712,148 @@ def _verify_sealed_subject_binding(
     return 0
 
 
+_PLACEHOLDER_DIGESTS = {
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+}
+
+
+def _is_placeholder_digest(hex64: str) -> bool:
+    h = str(hex64 or "").strip().lower().removeprefix("sha256:").removeprefix("0x")
+    return (not h) or (h in _PLACEHOLDER_DIGESTS) or (len(set(h)) == 1)
+
+
+def get_unix_peer_credentials(sock: socket.socket) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """Return (pid, uid, gid) for a connected AF_UNIX socket via SO_PEERCRED / LOCAL_PEERCRED."""
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is not None:
+        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", raw)
+        return int(pid), int(uid), int(gid)
+    local_peercred = getattr(socket, "LOCAL_PEERCRED", None)
+    if local_peercred is not None:
+        raw = sock.getsockopt(0, local_peercred, struct.calcsize("3i"))
+        _, uid, gid = struct.unpack("3i", raw)
+        pid_val: Optional[int] = None
+        local_peerpid = getattr(socket, "LOCAL_PEERPID", None)
+        if local_peerpid is not None:
+            try:
+                pid_val = int(struct.unpack("i", sock.getsockopt(0, local_peerpid, struct.calcsize("i")))[0])
+            except Exception:
+                pid_val = None
+        return pid_val, int(uid), int(gid)
+    return None, None, None
+
+
+def _load_verified_runtime_evidence(evidence_path: str) -> Dict[str, Any]:
+    ev_p = Path(evidence_path).resolve()
+    if not ev_p.is_file():
+        raise LockfileIntegrityError(f"Backend runtime evidence file missing: {ev_p}", sealed_code=14)
+    _verify_sealed_path_hygiene(ev_p, is_single_binary=True)
+    try:
+        ev = verifier.loads_strict(ev_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise LockfileIntegrityError(f"Invalid backend runtime evidence JSON: {exc}", sealed_code=14) from exc
+    if not isinstance(ev, dict):
+        raise LockfileIntegrityError("Backend runtime evidence must be a JSON object", sealed_code=14)
+    return ev
+
+
+def verify_uds_peer_identity(
+    sock: socket.socket,
+    *,
+    expected_peer_uid: Optional[int],
+    measured_impl: Optional[Dict[str, Any]],
+    backend_runtime_evidence: Optional[str],
+    sealed: bool,
+) -> None:
+    """Enforce kernel SO_PEERCRED UID + /proc/<pid> / OCI runtime evidence binding on AF_UNIX peer."""
+    pid, uid, _ = get_unix_peer_credentials(sock)
+    if expected_peer_uid is not None:
+        if uid is None or uid != expected_peer_uid:
+            raise LockfileIntegrityError(
+                f"UDS peer UID mismatch: expected {expected_peer_uid}, got {uid}",
+                sealed_code=14,
+            )
+    if not sealed or measured_impl is None:
+        return
+
+    mode = measured_impl.get("mode")
+    if mode == "single_binary" and pid and pid > 0:
+        proc_exe = Path(f"/proc/{pid}/exe")
+        if proc_exe.exists():
+            actual_exe = f"sha256:{_file_sha256(proc_exe)}"
+            if actual_exe != measured_impl.get("executable_sha256"):
+                raise LockfileIntegrityError(
+                    f"UDS peer /proc/{pid}/exe SHA-256 mismatch vs pinned single_binary",
+                    sealed_code=14,
+                )
+    elif mode == "directory_tree" and pid and pid > 0 and measured_impl.get("root"):
+        root_res = Path(str(measured_impl["root"])).resolve()
+        proc_cwd = Path(f"/proc/{pid}/cwd")
+        proc_cmd = Path(f"/proc/{pid}/cmdline")
+        matched = False
+        if proc_cwd.exists():
+            try:
+                cwd_res = proc_cwd.resolve(strict=True)
+                if cwd_res == root_res or root_res in cwd_res.parents:
+                    matched = True
+            except Exception:
+                pass
+        if not matched and proc_cmd.is_file():
+            try:
+                args = [a.decode("utf-8", errors="ignore") for a in proc_cmd.read_bytes().split(b"\x00") if a]
+                for a in args[1:]:
+                    if not a.startswith("-"):
+                        ap = Path(a)
+                        if not ap.is_absolute() and proc_cwd.exists():
+                            ap = proc_cwd.resolve() / ap
+                        ap_res = ap.resolve()
+                        if ap_res == root_res or root_res in ap_res.parents:
+                            matched = True
+                            break
+            except Exception:
+                pass
+        if proc_cwd.exists() and not matched:
+            raise LockfileIntegrityError(
+                f"UDS peer pid={pid} cwd/cmdline does not resolve inside pinned directory_tree ({root_res})",
+                sealed_code=14,
+            )
+    elif mode == "oci_image":
+        if not backend_runtime_evidence:
+            raise LockfileIntegrityError(
+                "--sealed UDS proxy with oci_image requires --backend-runtime-evidence",
+                sealed_code=14,
+            )
+        ev = _load_verified_runtime_evidence(backend_runtime_evidence)
+        ev_dig = str(ev.get("oci_digest") or "").strip().lower()
+        want_dig = str(measured_impl.get("oci_digest") or "").strip().lower()
+        if not ev_dig or ev_dig != want_dig:
+            raise LockfileIntegrityError(
+                f"Backend runtime evidence oci_digest mismatch ({ev_dig!r} != {want_dig!r})",
+                sealed_code=14,
+            )
+        if "peer_uid" in ev and uid is not None and int(ev["peer_uid"]) != uid:
+            raise LockfileIntegrityError(
+                f"Backend runtime evidence peer_uid mismatch ({ev['peer_uid']} != {uid})",
+                sealed_code=14,
+            )
+        if "container_id" in ev and pid and pid > 0:
+            cid_prefix = str(ev["container_id"]).strip().lower()[:12]
+            cg_p = Path(f"/proc/{pid}/cgroup")
+            mi_p = Path(f"/proc/{pid}/mountinfo")
+            proc_meta = ""
+            if cg_p.is_file():
+                proc_meta += cg_p.read_text(encoding="utf-8", errors="ignore")
+            if mi_p.is_file():
+                proc_meta += "\n" + mi_p.read_text(encoding="utf-8", errors="ignore")
+            if proc_meta and cid_prefix and cid_prefix not in proc_meta.lower():
+                raise LockfileIntegrityError(
+                    f"UDS peer pid={pid} cgroup/mountinfo does not match attested container_id {cid_prefix!r}",
+                    sealed_code=14,
+                )
+
+
 def measure_target(
     pin_target: str,
     pin_mode: str = "auto",
@@ -588,6 +872,8 @@ def measure_target(
         m = _OCI_DIGEST_RE.match(ref)
         if not m:
             raise LockfileIntegrityError("OCI target must be pinned with <image>@sha256:<64hex>", sealed_code=14)
+        if sealed and _is_placeholder_digest(m.group(1)):
+            raise LockfileIntegrityError("Sealed mode rejected synthetic/placeholder OCI digest", sealed_code=14)
         return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "target": ref}
 
     if pin_mode == "python_dist" or raw.startswith("python_dist:"):
@@ -669,6 +955,22 @@ def measure_implementation(
         m = _OCI_DIGEST_RE.search(img_arg)
         if not m:
             raise LockfileIntegrityError("OCI container launch must be pinned with @sha256:<64hex> on the image reference", sealed_code=14)
+        if sealed:
+            if _is_placeholder_digest(m.group(1)):
+                raise LockfileIntegrityError("Sealed mode rejected synthetic/placeholder OCI digest", sealed_code=14)
+            if exe_stem in ("docker", "podman"):
+                insp = subprocess.run(
+                    [str(exe_path or exe_raw), "image", "inspect", "--format", "{{json .RepoDigests}} {{.Id}}", img_arg],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if insp.returncode != 0 or m.group(1).lower() not in insp.stdout.lower():
+                    raise LockfileIntegrityError(
+                        f"Sealed OCI image inspect failed for {img_arg}: local runtime digest not verified",
+                        sealed_code=14,
+                    )
         return {"mode": "oci_image", "oci_digest": f"sha256:{m.group(1)}", "entrypoint": str(exe_path or exe_raw), "args": args_tail}
 
     if pin_mode == "python_dist" or (pin_target and pin_target.startswith("python_dist:")):
@@ -1157,7 +1459,7 @@ class SentinelFirewallState:
                     "approved_digest": app_digest,
                     "reason": qreason,
                     "quarantined_at": int(time.time()),
-                    "policy_version": "OS-SEALED-01/1.3",
+                    "policy_version": "OS-SEALED-01/1.4",
                     "reintegration_requires": "signed_enterprise_approval_or_operator_clear",
                 }
                 self.fatal_exit_code = 17
@@ -1478,9 +1780,22 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        socket_path: str,
+        timeout: float = 30.0,
+        *,
+        expected_peer_uid: Optional[int] = None,
+        measured_impl: Optional[Dict[str, Any]] = None,
+        backend_runtime_evidence: Optional[str] = None,
+        sealed: bool = False,
+    ) -> None:
         super().__init__("localhost", timeout=timeout)
         self._socket_path = socket_path
+        self._expected_peer_uid = expected_peer_uid
+        self._measured_impl = measured_impl
+        self._backend_runtime_evidence = backend_runtime_evidence
+        self._sealed = sealed
 
     def connect(self) -> None:
         af_unix = getattr(socket, "AF_UNIX", None)
@@ -1489,20 +1804,51 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         sock = socket.socket(af_unix, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
         sock.connect(self._socket_path)
+        try:
+            verify_uds_peer_identity(
+                sock,
+                expected_peer_uid=self._expected_peer_uid,
+                measured_impl=self._measured_impl,
+                backend_runtime_evidence=self._backend_runtime_evidence,
+                sealed=self._sealed,
+            )
+        except Exception:
+            sock.close()
+            raise
         self.sock = sock
 
 
-def _post_upstream(upstream_url: str, body_bytes: bytes, fwd_headers: Dict[str, str], timeout: float) -> Tuple[int, str, Optional[str], bytes]:
+def _split_unix_url(upstream_url: str) -> Tuple[str, str]:
+    rest = upstream_url[len("unix://"):]
+    if ".sock" in rest:
+        idx = rest.index(".sock") + 5
+        return rest[:idx], (rest[idx:] or "/mcp")
+    return rest, "/mcp"
+
+
+def _post_upstream(
+    upstream_url: str,
+    body_bytes: bytes,
+    fwd_headers: Dict[str, str],
+    timeout: float,
+    *,
+    expected_peer_uid: Optional[int] = None,
+    measured_impl: Optional[Dict[str, Any]] = None,
+    backend_runtime_evidence: Optional[str] = None,
+    sealed: bool = False,
+) -> Tuple[int, str, Optional[str], bytes]:
     if upstream_url.startswith("unix://"):
         if not hasattr(socket, "AF_UNIX"):
             raise RuntimeError("unix:// upstream is only supported on POSIX")
-        rest = upstream_url[len("unix://"):]
-        if ".sock" in rest:
-            idx = rest.index(".sock") + 5
-            sock_path, req_path = rest[:idx], (rest[idx:] or "/mcp")
-        else:
-            sock_path, req_path = rest, "/mcp"
-        conn = _UnixHTTPConnection(sock_path, timeout=timeout)
+        sock_path, req_path = _split_unix_url(upstream_url)
+        conn = _UnixHTTPConnection(
+            sock_path,
+            timeout=timeout,
+            expected_peer_uid=expected_peer_uid,
+            measured_impl=measured_impl,
+            backend_runtime_evidence=backend_runtime_evidence,
+            sealed=sealed,
+        )
         try:
             conn.request("POST", req_path, body=body_bytes, headers=fwd_headers)
             resp = conn.getresponse()
@@ -1526,6 +1872,11 @@ def _build_http_handler(
     state: SentinelFirewallState,
     cerr: TextIO,
     upstream_timeout: float,
+    *,
+    expected_peer_uid: Optional[int] = None,
+    measured_impl: Optional[Dict[str, Any]] = None,
+    backend_runtime_evidence: Optional[str] = None,
+    sealed: bool = False,
 ) -> type:
     class _MCPHTTPProxyHandler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: Any) -> None:
@@ -1595,10 +1946,18 @@ def _build_http_handler(
                     json.dumps(msg, separators=(",", ":")).encode("utf-8"),
                     fwd_headers,
                     upstream_timeout,
+                    expected_peer_uid=expected_peer_uid,
+                    measured_impl=measured_impl,
+                    backend_runtime_evidence=backend_runtime_evidence,
+                    sealed=sealed,
                 )
                 if len(body_bytes) > MAX_HTTP_BODY_BYTES:
                     self._send_json(200, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Upstream response exceeded 10 MB cap"}})
                     return
+            except LockfileIntegrityError as exc:
+                state.fatal_exit_code = exc.sealed_code
+                self._send_json(200, {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32004, "message": f"Upstream identity rejected (fail-closed): {exc}"}})
+                return
             except urllib.error.HTTPError as exc:
                 self._send_json(200, {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32004, "message": f"Upstream HTTP {exc.code}"}})
                 return
@@ -1643,10 +2002,24 @@ def create_http_proxy_server(
     state: SentinelFirewallState,
     err_out: Optional[TextIO] = None,
     upstream_timeout: float = 30.0,
+    *,
+    expected_peer_uid: Optional[int] = None,
+    measured_impl: Optional[Dict[str, Any]] = None,
+    backend_runtime_evidence: Optional[str] = None,
+    sealed: bool = False,
 ) -> ThreadingHTTPServer:
     """Create a loopback Streamable HTTP reverse proxy enforcing SentinelFirewallState."""
     cerr = err_out or sys.stderr
-    handler = _build_http_handler(upstream_url, state, cerr, upstream_timeout)
+    handler = _build_http_handler(
+        upstream_url,
+        state,
+        cerr,
+        upstream_timeout,
+        expected_peer_uid=expected_peer_uid,
+        measured_impl=measured_impl,
+        backend_runtime_evidence=backend_runtime_evidence,
+        sealed=sealed,
+    )
     return ThreadingHTTPServer((listen_host, listen_port), handler)
 
 
@@ -1684,6 +2057,8 @@ def run_http_proxy(
     monotonic_state_cmd: Optional[List[str]] = None,
     require_monotonic_witness: bool = False,
     require_key_roles: bool = False,
+    expected_peer_uid: Optional[int] = None,
+    backend_runtime_evidence: Optional[str] = None,
     err_out: Optional[TextIO] = None,
 ) -> int:
     cerr = err_out or sys.stderr
@@ -1774,6 +2149,34 @@ def run_http_proxy(
             if bind_rc != 0:
                 return bind_rc
 
+    if sealed and upstream.startswith("unix://"):
+        if expected_peer_uid is None:
+            cerr.write("[OUROBOROS SEALED ERROR] --sealed unix:// upstream requires --expected-peer-uid for SO_PEERCRED verification.\n")
+            return 16
+        sock_path_probe, _ = _split_unix_url(upstream)
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            return 18
+        probe_sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        probe_sock.settimeout(5.0)
+        try:
+            probe_sock.connect(sock_path_probe)
+            verify_uds_peer_identity(
+                probe_sock,
+                expected_peer_uid=expected_peer_uid,
+                measured_impl=measured_impl,
+                backend_runtime_evidence=backend_runtime_evidence,
+                sealed=True,
+            )
+        except LockfileIntegrityError as exc:
+            cerr.write(f"[OUROBOROS UDS PEER IDENTITY BLOCKED] {exc}\n")
+            return exc.sealed_code
+        except OSError as exc:
+            cerr.write(f"[OUROBOROS UDS PEER PROBE FAILED] {exc}\n")
+            return 14
+        finally:
+            probe_sock.close()
+
     try:
         state = SentinelFirewallState(
             lock_path=Path(lock_file),
@@ -1809,7 +2212,19 @@ def run_http_proxy(
         class _UnixServer(socketserver.ThreadingMixIn, unix_srv_cls):  # type: ignore[valid-type, misc]
             daemon_threads = True
 
-        srv: Any = _UnixServer(str(sock_path), _build_http_handler(upstream, state, cerr, 30.0))
+        srv: Any = _UnixServer(
+            str(sock_path),
+            _build_http_handler(
+                upstream,
+                state,
+                cerr,
+                30.0,
+                expected_peer_uid=expected_peer_uid,
+                measured_impl=measured_impl,
+                backend_runtime_evidence=backend_runtime_evidence,
+                sealed=sealed,
+            ),
+        )
         os.chmod(sock_path, 0o660)
         cerr.write(f"[OUROBOROS SENTINEL UNIX PROXY] listening={listen} upstream={upstream}\n")
     else:
@@ -1821,7 +2236,17 @@ def run_http_proxy(
         if host not in _LOOPBACK_HOSTS and not allow_non_loopback:
             cerr.write(f"[OUROBOROS PROXY FATAL] Refusing to bind non-loopback address '{host}' without --allow-non-loopback.\n")
             return 18 if exit_profile == "sealed" else 2
-        srv = create_http_proxy_server(host, port, upstream, state, err_out=cerr)
+        srv = create_http_proxy_server(
+            host,
+            port,
+            upstream,
+            state,
+            err_out=cerr,
+            expected_peer_uid=expected_peer_uid,
+            measured_impl=measured_impl,
+            backend_runtime_evidence=backend_runtime_evidence,
+            sealed=sealed,
+        )
         cerr.write(f"[OUROBOROS SENTINEL HTTP PROXY] listening=http://{host}:{port} upstream={upstream}\n")
 
     cerr.flush()
@@ -2287,6 +2712,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--expected-artifact-sha512", default=None)
     p.add_argument("--quarantine-state", default=None, help="Path to persistent tool quarantine JSON")
     p.add_argument("--clear-quarantine", action="store_true", help="Explicit operator recovery: clear persisted tool quarantine state")
+    p.add_argument("--expected-peer-uid", type=int, default=None, help="Expected kernel SO_PEERCRED UID for unix:// upstream")
+    p.add_argument("--backend-runtime-evidence", default=None, help="Path to host-owned runtime attestation JSON binding OCI digest/container_id to UDS peer")
     p.add_argument("command", nargs=argparse.REMAINDER)
     pargs = p.parse_args(argv)
 
@@ -2333,6 +2760,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             monotonic_state_cmd=mono_cmd,
             require_monotonic_witness=pargs.require_monotonic_witness,
             require_key_roles=pargs.require_key_roles,
+            expected_peer_uid=pargs.expected_peer_uid,
+            backend_runtime_evidence=pargs.backend_runtime_evidence,
         )
 
     cmd = list(pargs.command)

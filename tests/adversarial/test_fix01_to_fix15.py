@@ -616,6 +616,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 now=self.now,
                 slots_dir=slots,
                 active_link=active_link,
+                healthcheck_cmd=[sys.executable, "-c", "pass"],
             )
 
     @unittest.skipUnless(_can_symlink(), "OS symlink privilege required (non-privileged Windows)")
@@ -655,6 +656,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 candidate_envelope=self.candidate_envelope,
                 state_out_path=root / "promotion-state.dsse.json",
                 init_promotion=True, now=self.now, slots_dir=slots, active_link=active,
+                healthcheck_cmd=[sys.executable, "-c", "pass"],
             )
             self.assertEqual(rc, 22, msg)
             self.assertEqual(active.read_text(encoding="utf-8"), "operator-owned marker")
@@ -745,6 +747,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 state_out_path=state_out, init_promotion=True, now=self.now,
                 monotonic_state_cmd=[sys.executable, str(witness_py)],
                 slots_dir=slots, active_link=active,
+                healthcheck_cmd=[sys.executable, "-c", "pass"],
             )
             self.assertEqual(rc, 22, msg)
             self.assertIn("active slot and state_out restored", msg)

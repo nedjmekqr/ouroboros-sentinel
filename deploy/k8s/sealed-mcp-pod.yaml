@@ -15,8 +15,7 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified Ouroboros Sentinel OCI image digest
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -40,9 +39,12 @@ spec:
         - /trust/enterprise-approval.dsse.json
         - --revocation-state
         - /state/revocation-hwm.json
+        - --require-key-roles
+        - --require-monotonic-witness
+        - --monotonic-state-cmd
+        - /usr/local/bin/ouroboros-tpm-witness
         - --expected-artifact-sha256
-        # EXAMPLE PLACEHOLDER DIGEST — replace with your verified MCP server artifact sha256
-        - 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        - PENDING_GHCR_HEX
         - --sealed
       volumeMounts:
         - name: trust-material
@@ -55,8 +57,7 @@ spec:
           mountPath: /state
   containers:
     - name: ouroboros-proxy
-      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified Ouroboros Sentinel OCI image digest
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -68,12 +69,21 @@ spec:
       command:
         - sentinel-proxy
         - --listen
-        - 127.0.0.1:8787
+        - 0.0.0.0:8787
+        - --allow-non-loopback
         - --upstream
         - unix:///run/mcp/backend.sock
         - --lock
         - /trust/mcp-lock.json
         - --sealed
+        - --require-key-roles
+        - --require-monotonic-witness
+        - --monotonic-state-cmd
+        - /usr/local/bin/ouroboros-tpm-witness
+        - --expected-peer-uid
+        - "10041"
+        - --backend-runtime-evidence
+        - /evidence/backend-oci.json
         - --require-dsse
         - /trust/passport.dsse.json
         - --jwks
@@ -89,8 +99,7 @@ spec:
         - --quarantine-state
         - /state/quarantine-state.json
         - --pin-target
-        # EXAMPLE PLACEHOLDER DIGEST — replace with your verified MCP server OCI image digest
-        - oci_image:registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:PENDING_GHCR_DIGEST
       ports:
         - containerPort: 8787
       volumeMounts:
@@ -102,12 +111,16 @@ spec:
           readOnly: true
         - name: hwm-state
           mountPath: /state
+        - name: backend-evidence
+          mountPath: /evidence
+          readOnly: true
         - name: mcp-uds
           mountPath: /run/mcp
     - name: mcp-server
-      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified OCI image digest matching --pin-target above
-      image: registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
       securityContext:
+        runAsUser: 10041
+        runAsGroup: 10041
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
         seccompProfile:
@@ -128,6 +141,9 @@ spec:
     - name: hwm-state
       persistentVolumeClaim:
         claimName: ouroboros-hwm-pvc
+    - name: backend-evidence
+      configMap:
+        name: ouroboros-backend-evidence
     - name: mcp-uds
       emptyDir:
         medium: Memory

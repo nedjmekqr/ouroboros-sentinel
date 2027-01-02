@@ -17,8 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestReleaseProvenance(unittest.TestCase):
-    def test_version_matches_3124(self) -> None:
-        self.assertEqual(CLIENT_VERSION, "3.12.4")
+    def test_version_matches_3125(self) -> None:
+        self.assertEqual(CLIENT_VERSION, "3.12.5")
 
     def test_archive_release_provenance_and_wheel_equivalence_when_bundled(self) -> None:
         prov_path = REPO_ROOT / "RELEASE_PROVENANCE.json"
@@ -55,8 +55,8 @@ class TestReleaseProvenance(unittest.TestCase):
             self.assertEqual(hashlib.sha256(blob).hexdigest(), recorded[rel]["sha256"], rel)
 
         # Verify PyPI wheel & sdist match src/ouroboros_sentinel/*.py byte-for-byte
-        whl = rel_dir / "ouroboros_sentinel-3.12.4-py3-none-any.whl"
-        sdist = rel_dir / "ouroboros_sentinel-3.12.4.tar.gz"
+        whl = rel_dir / "ouroboros_sentinel-3.12.5-py3-none-any.whl"
+        sdist = rel_dir / "ouroboros_sentinel-3.12.5.tar.gz"
         self.assertTrue(whl.is_file())
         self.assertTrue(sdist.is_file())
 
@@ -69,7 +69,7 @@ class TestReleaseProvenance(unittest.TestCase):
                 self.assertEqual(zf.read(rel), expected_bytes, f"Wheel mismatch on {rel}")
         with tarfile.open(sdist, "r:gz") as tf:
             for rel, expected_bytes in src_files.items():
-                member = tf.getmember(f"ouroboros_sentinel-3.12.4/src/{rel}")
+                member = tf.getmember(f"ouroboros_sentinel-3.12.5/src/{rel}")
                 f_obj = tf.extractfile(member)
                 assert f_obj is not None
                 self.assertEqual(f_obj.read(), expected_bytes, f"Sdist mismatch on {rel}")

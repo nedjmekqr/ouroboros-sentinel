@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -101,8 +102,44 @@ def loads_strict(raw_text: str) -> Any:
     return json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_non_finite)
 
 
+def _fsync_parent_dir(path: Path) -> None:
+    """Fsync parent directory on POSIX so os.replace/unlink directory entries are crash-durable."""
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+    finally:
+        os.close(dfd)
+
+
+def _restore_raw_bytes_atomic(path: Path, previous_bytes: bytes | None) -> None:
+    if previous_bytes is None:
+        path.unlink(missing_ok=True)
+        _fsync_parent_dir(path)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.rb.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(previous_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        _fsync_parent_dir(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write JSON with fsync + os.replace."""
+    """Atomically write JSON with fsync + os.replace + parent-dir fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -113,6 +150,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
+        _fsync_parent_dir(path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -666,26 +704,37 @@ def _append_hwm_audit(state_path: Path, entry: dict[str, Any]) -> None:
         os.close(fd)
 
 
-def _read_monotonic_witness(cmd: list[str], key_field: str) -> tuple[bool, int, str]:
+def _read_revocation_witness(cmd: list[str]) -> tuple[bool, int, str, str]:
+    """Read (ok, seq, snapshot_digest, err) from external monotonic witness command."""
     try:
         proc = subprocess.run([*cmd, "read"], capture_output=True, text=True, timeout=15, check=False)
     except Exception as exc:
-        return False, 0, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
+        return False, 0, "", f"STATE_MONOTONIC_CMD_FAILED: {exc}"
     if proc.returncode != 0:
-        return False, 0, f"STATE_MONOTONIC_CMD_FAILED: read exited {proc.returncode}: {proc.stderr.strip()}"
+        return False, 0, "", f"STATE_MONOTONIC_CMD_FAILED: read exited {proc.returncode}: {proc.stderr.strip()}"
     out = proc.stdout.strip()
     if not out:
-        return True, 0, "OK"
+        return True, 0, "", "OK"
     try:
         if out.lstrip().startswith("{"):
             obj = loads_strict(out)
-            val = obj.get(key_field, 0)
+            if not isinstance(obj, dict):
+                return False, 0, "", "STATE_MONOTONIC_CMD_INVALID: witness JSON must be an object"
+            val = obj.get("revocation_sequence", 0)
             if type(val) is not int or val < 0:
-                return False, 0, f"STATE_MONOTONIC_CMD_INVALID: {key_field} must be non-negative int"
-            return True, val, "OK"
-        return True, int(out), "OK"
+                return False, 0, "", "STATE_MONOTONIC_CMD_INVALID: revocation_sequence must be non-negative int"
+            dig = str(obj.get("snapshot_digest") or "").strip().lower()
+            if val > 0 and not re.fullmatch(r"0x[0-9a-f]{64}", dig):
+                return False, 0, "", "STATE_MONOTONIC_CMD_INVALID: witness revocation_sequence > 0 missing valid snapshot_digest"
+            return True, val, dig, "OK"
+        val = int(out)
+        if val < 0:
+            return False, 0, "", "STATE_MONOTONIC_CMD_INVALID: negative witness sequence"
+        if val > 0:
+            return False, 0, "", "STATE_MONOTONIC_CMD_INVALID: witness must return JSON with revocation_sequence and snapshot_digest"
+        return True, 0, "", "OK"
     except Exception as exc:
-        return False, 0, f"STATE_MONOTONIC_CMD_INVALID: {exc}"
+        return False, 0, "", f"STATE_MONOTONIC_CMD_INVALID: {exc}"
 
 
 def _write_monotonic_witness(cmd: list[str], payload: dict[str, Any]) -> tuple[bool, str]:
@@ -727,6 +776,37 @@ def _check_and_update_revocation_hwm(
 
     try:
         with _exclusive_state_lock(state_path):
+            txn_path = Path(f"{state_path}.txn.json")
+            rec_path = Path(f"{state_path}.recovery_required.json")
+            if rec_path.exists() or txn_path.exists():
+                if not monotonic_state_cmd:
+                    return False, "OS_WITNESS_RECOVERY_REQUIRED: pending witness transaction requires --monotonic-state-cmd to reconcile", 22
+                j_src = rec_path if rec_path.exists() else txn_path
+                try:
+                    j_doc = loads_strict(j_src.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    return False, f"OS_WITNESS_RECOVERY_REQUIRED: unreadable witness journal ({exc})", 22
+                rj_ok, rj_seq, rj_dig, rj_err = _read_revocation_witness(monotonic_state_cmd)
+                if not rj_ok:
+                    atomic_write_json(rec_path, j_doc)
+                    return False, f"OS_WITNESS_RECOVERY_REQUIRED: {rj_err}", 22
+                c_seq = j_doc.get("candidate_seq")
+                c_dig = str(j_doc.get("candidate_digest") or "")
+                p_seq = j_doc.get("pre_seq")
+                p_dig = str(j_doc.get("pre_digest") or "")
+                if (rj_seq, rj_dig) == (c_seq, c_dig):
+                    atomic_write_json(state_path, j_doc["candidate_hwm"])
+                    _append_hwm_audit(state_path, {"action": "recover_forward", "prev_sequence": p_seq, "new_sequence": c_seq, "snapshot_digest": c_dig, "ts": int(now_ts)})
+                elif (rj_seq, rj_dig) == (p_seq, p_dig):
+                    prev_b64 = j_doc.get("prev_hwm_b64")
+                    _restore_raw_bytes_atomic(state_path, base64.b64decode(prev_b64) if isinstance(prev_b64, str) else None)
+                else:
+                    atomic_write_json(rec_path, j_doc)
+                    return False, f"OS_WITNESS_RECOVERY_REQUIRED: witness ({rj_seq}, {rj_dig}) matches neither pre-state nor candidate", 22
+                txn_path.unlink(missing_ok=True)
+                rec_path.unlink(missing_ok=True)
+                _fsync_parent_dir(state_path)
+
             if init_state and state_path.exists():
                 return False, f"ANTI_ROLLBACK_VIOLATION: HWM state already exists ({state_path}); --init-revocation-state cannot overwrite existing state", 15
 
@@ -751,14 +831,20 @@ def _check_and_update_revocation_hwm(
             cur_boot = _read_boot_id()
             cur_mono = time.monotonic()
 
+            w_seq = 0
+            w_dig = ""
             if monotonic_state_cmd:
-                w_ok, w_seq, w_err = _read_monotonic_witness(monotonic_state_cmd, "revocation_sequence")
+                w_ok, w_seq, w_dig, w_err = _read_revocation_witness(monotonic_state_cmd)
                 if not w_ok:
                     return False, w_err, 22
                 if init_state and w_seq > 0:
                     return False, f"HWM_STATE_RESTORE_DETECTED: monotonic witness already at seq {w_seq} on --init-revocation-state", 15
                 if w_seq > high_seq:
                     return False, f"HWM_STATE_RESTORE_DETECTED: local HWM seq {high_seq} < monotonic witness {w_seq}", 15
+                if w_seq > 0 and w_seq == high_seq and w_dig != high_digest:
+                    return False, f"HWM_WITNESS_DIGEST_MISMATCH: local HWM digest {high_digest} != monotonic witness digest {w_dig} at seq {w_seq}", 15
+                if w_seq > 0 and seq == w_seq and snap_digest != w_dig:
+                    return False, f"WITNESS_EQUIVOCATION: candidate digest {snap_digest} != monotonic witness digest {w_dig} at seq {seq}", 15
 
             if prev_boot == cur_boot and prev_mono > 0 and cur_mono > prev_mono:
                 elapsed_mono = cur_mono - prev_mono
@@ -824,37 +910,59 @@ def _check_and_update_revocation_hwm(
                 "last_monotonic_sec": cur_mono,
                 "cumulative_monotonic_sec": round(cum_mono + delta_mono, 3),
             }
-            try:
-                atomic_write_json(state_path, new_hwm)
-            except Exception as exc:
-                return False, f"STATE_PERSISTENCE_FAILED: {exc}", 22
-
             if monotonic_state_cmd:
+                txn_doc = {
+                    "schema": "ouroboros.hwm_txn.v1",
+                    "pre_seq": w_seq,
+                    "pre_digest": w_dig,
+                    "candidate_seq": seq,
+                    "candidate_digest": snap_digest,
+                    "prev_hwm_b64": base64.b64encode(prev_hwm_bytes).decode("ascii") if prev_hwm_bytes is not None else None,
+                    "candidate_hwm": new_hwm,
+                }
+                try:
+                    atomic_write_json(txn_path, txn_doc)
+                    atomic_write_json(state_path, new_hwm)
+                except Exception as exc:
+                    txn_path.unlink(missing_ok=True)
+                    _fsync_parent_dir(state_path)
+                    return False, f"STATE_PERSISTENCE_FAILED: {exc}", 22
+
                 w_ok, w_err = _write_monotonic_witness(
                     monotonic_state_cmd,
                     {"revocation_sequence": seq, "snapshot_digest": snap_digest},
                 )
-                if not w_ok:
+                r_ok, r_seq, r_dig, r_err = _read_revocation_witness(monotonic_state_cmd)
+                if r_ok and r_seq == seq and r_dig == snap_digest:
+                    txn_path.unlink(missing_ok=True)
+                    _fsync_parent_dir(state_path)
+                elif (not w_ok) and r_ok and r_seq == w_seq and r_dig == w_dig:
                     rb_err = ""
                     try:
-                        if prev_hwm_bytes is None:
-                            state_path.unlink(missing_ok=True)
-                        else:
-                            fd_rb, tmp_rb = tempfile.mkstemp(prefix=f".{state_path.name}.rb.", dir=str(state_path.parent))
-                            tmp_rb_p = Path(tmp_rb)
-                            try:
-                                with os.fdopen(fd_rb, "wb") as fh_rb:
-                                    fh_rb.write(prev_hwm_bytes)
-                                    fh_rb.flush()
-                                    os.fsync(fh_rb.fileno())
-                                os.replace(tmp_rb_p, state_path)
-                            finally:
-                                tmp_rb_p.unlink(missing_ok=True)
+                        _restore_raw_bytes_atomic(state_path, prev_hwm_bytes)
+                        txn_path.unlink(missing_ok=True)
+                        _fsync_parent_dir(state_path)
                     except Exception as rb_exc:
                         rb_err = f"; HWM_ROLLBACK_FAILED: {rb_exc}"
                     if rb_err:
                         return False, f"{w_err}{rb_err}", 22
                     return False, f"{w_err}; local HWM restored", 22
+                else:
+                    try:
+                        atomic_write_json(rec_path, txn_doc)
+                        txn_path.unlink(missing_ok=True)
+                        _fsync_parent_dir(state_path)
+                    except Exception as rec_exc:
+                        return False, f"OS_WITNESS_RECOVERY_REQUIRED: witness state ambiguous and journal write failed ({rec_exc})", 22
+                    return False, (
+                        f"OS_WITNESS_RECOVERY_REQUIRED: witness write/read ambiguous "
+                        f"(write_ok={w_ok}, read_ok={r_ok}, read_seq={r_seq}, err={r_err})"
+                    ), 22
+            else:
+                try:
+                    atomic_write_json(state_path, new_hwm)
+                except Exception as exc:
+                    return False, f"STATE_PERSISTENCE_FAILED: {exc}", 22
 
             try:
                 _append_hwm_audit(
@@ -872,6 +980,87 @@ def _check_and_update_revocation_hwm(
             return True, "OK", 0
     except RuntimeError as exc:
         return False, str(exc), 22
+
+
+def verify_rules_manifest(
+    rules_manifest: dict[str, Any],
+    jwks: dict[str, Any],
+    *,
+    revocations: dict[str, Any] | None = None,
+    force_stdlib: bool = False,
+    require_native_crypto: bool = False,
+    require_key_roles: bool = False,
+) -> tuple[bool, str, int, str]:
+    """Verify DSSE or legacy signed rules-manifest and return (ok, msg, sealed_code, normalized_digest)."""
+    if not isinstance(rules_manifest, dict):
+        return False, "SCHEMA_OR_SERIALIZATION_INVALID: rules_manifest must be a JSON object", 10, ""
+
+    body: dict[str, Any]
+    rm_kid: str | None = None
+    if "payloadType" in rules_manifest and "signatures" in rules_manifest:
+        ok, err, rm_stmt, _, rm_ptype, rm_kid, _ = verify_dsse_envelope(
+            rules_manifest,
+            jwks,
+            force_stdlib=force_stdlib,
+            require_native_crypto=require_native_crypto,
+            expected_role="vendor_attestation",
+            require_role=require_key_roles,
+        )
+        if not ok or rm_stmt is None:
+            return False, err, (12 if _is_key_error_msg(err) else 11), ""
+        if rm_ptype == "application/vnd.ouroboros.rules-manifest+json":
+            body = rm_stmt
+        elif rm_ptype == "application/vnd.in-toto+json" and rm_stmt.get("_type") == "https://in-toto.io/Statement/v1":
+            pred = rm_stmt.get("predicate")
+            if not isinstance(pred, dict):
+                return False, "SCHEMA_OR_SERIALIZATION_INVALID: rules-manifest Statement missing predicate", 10, ""
+            body = pred
+        else:
+            return False, f"SCHEMA_OR_SERIALIZATION_INVALID: unexpected rules-manifest DSSE payloadType {rm_ptype!r}", 10, ""
+        rm_dig = str(body.get("rules_manifest_digest") or "").strip()
+        if not rm_dig:
+            return False, "SCHEMA_OR_SERIALIZATION_INVALID: rules-manifest DSSE missing rules_manifest_digest", 10, ""
+    else:
+        rm_kid_raw = rules_manifest.get("signing_kid")
+        rm_sig = rules_manifest.get("signature_b64u")
+        rm_dig = str(rules_manifest.get("rules_manifest_digest") or "").strip()
+        rm_keys, rm_jerr, rm_jcode = _index_jwks_strict(
+            jwks,
+            expected_role="vendor_attestation",
+            require_role=require_key_roles,
+        )
+        if rm_keys is None:
+            return False, rm_jerr, rm_jcode, ""
+        rm_jwk = rm_keys.get(rm_kid_raw) if isinstance(rm_kid_raw, str) else None
+        if not rm_jwk or not isinstance(rm_sig, str) or not rm_dig:
+            return False, "SIGNATURE_INVALID: rules-manifest missing signing_kid, digest, or signature", 11, ""
+        rm_kid = rm_kid_raw
+        try:
+            rm_raw_sig = _b64u_decode(rm_sig)
+        except Exception:
+            return False, "SIGNATURE_INVALID: malformed rules-manifest signature", 11, ""
+        rm_msg = f"rules-manifest:ORS-1.1:{rm_dig}".encode("utf-8")
+        if not verify_es256(rm_msg, rm_raw_sig, rm_jwk, force_stdlib=force_stdlib, require_native_crypto=require_native_crypto):
+            return False, "SIGNATURE_INVALID: rules-manifest ES256 signature verification failed", 11, ""
+        body = rules_manifest
+
+    if revocations is not None and rm_kid:
+        for rk in revocations.get("revoked_kids") or []:
+            if isinstance(rk, dict) and rk.get("kid") == rm_kid:
+                return False, f"REVOKED: rules-manifest signing key '{rm_kid}' is revoked", 13, ""
+
+    want_rm = rm_dig.lower().removeprefix("0x")
+    if "rules" in body:
+        rules_list = body.get("rules")
+        if not isinstance(rules_list, list):
+            return False, "SCHEMA_OR_SERIALIZATION_INVALID: rules-manifest rules must be a list", 10, ""
+        if "rule_count" in body and body.get("rule_count") != len(rules_list):
+            return False, "ARTIFACT_MISMATCH: rules-manifest rule_count mismatch", 14, ""
+        calc_dig = hashlib.sha256(json.dumps(rules_list, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if calc_dig != want_rm:
+            return False, f"ARTIFACT_MISMATCH: rules-manifest rules SHA-256 mismatch (computed={calc_dig}, declared={want_rm})", 14, ""
+
+    return True, "OK", 0, want_rm
 
 
 def verify_bundle(
@@ -954,27 +1143,17 @@ def verify_bundle(
         return _ret(2, 10, "SCHEMA_OR_SERIALIZATION_INVALID: non-numeric predicate.issued_at", statement)
 
     if rules_manifest is not None:
-        rm_kid = rules_manifest.get("signing_kid")
-        rm_sig = rules_manifest.get("signature_b64u")
-        rm_dig = str(rules_manifest.get("rules_manifest_digest") or "")
-        rm_keys, rm_jerr, rm_jcode = _index_jwks_strict(
+        rm_ok, rm_err, rm_sealed, want_rm = verify_rules_manifest(
+            rules_manifest,
             jwks,
-            expected_role="vendor_attestation",
-            require_role=require_key_roles,
+            revocations=revocations,
+            force_stdlib=force_stdlib,
+            require_native_crypto=require_native_crypto,
+            require_key_roles=require_key_roles,
         )
-        if rm_keys is None:
-            return _ret(2, rm_jcode, rm_jerr, statement)
-        rm_jwk = rm_keys.get(rm_kid) if isinstance(rm_kid, str) else None
-        if not rm_jwk or not isinstance(rm_sig, str) or not rm_dig:
-            return _ret(2, 11, "SIGNATURE_INVALID: rules-manifest missing signing_kid, digest, or signature", statement)
-        try:
-            rm_raw_sig = _b64u_decode(rm_sig)
-        except Exception:
-            return _ret(2, 11, "SIGNATURE_INVALID: malformed rules-manifest signature", statement)
-        rm_msg = f"rules-manifest:ORS-1.1:{rm_dig}".encode("utf-8")
-        if not verify_es256(rm_msg, rm_raw_sig, rm_jwk, force_stdlib=force_stdlib, require_native_crypto=require_native_crypto):
-            return _ret(2, 11, "SIGNATURE_INVALID: rules-manifest ES256 signature verification failed", statement)
-        want_rm = rm_dig.lower().removeprefix("0x")
+        if not rm_ok:
+            rm_legacy = {10: 2, 11: 2, 12: 2, 13: 4, 14: 5}.get(rm_sealed, 2)
+            return _ret(rm_legacy, rm_sealed, rm_err, statement)
         got_rm = str(v_pred.get("rules_manifest_digest") or "").lower().removeprefix("0x")
         if not got_rm or got_rm != want_rm:
             return _ret(5, 14, f"SUBJECT_MISMATCH: rules_manifest_digest mismatch (passport={got_rm or 'none'}, manifest={want_rm})", statement)

@@ -323,7 +323,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--slots-dir", default=None)
         p.add_argument("--active-link", default=None)
         p.add_argument("--healthcheck-cmd", default=None)
+        p.add_argument("--state-only", action="store_true", help="Explicitly allow state-only verification without A/B slot switch (disallowed under --sealed)")
+        p.add_argument("--sealed", action="store_true", help="Require full A/B slot switch and healthcheck")
         pargs = p.parse_args(raw_argv[1:])
+        if not pargs.state_only and not (pargs.slots_dir and pargs.active_link and pargs.healthcheck_cmd):
+            print("SEALED_POLICY_VIOLATION: verify-promotion requires --slots-dir, --active-link, and --healthcheck-cmd (or pass --state-only)")
+            return 16
         cand = verifier.loads_strict(Path(pargs.candidate).read_text(encoding="utf-8"))
         cur = verifier.loads_strict(Path(pargs.current).read_text(encoding="utf-8")) if pargs.current and Path(pargs.current).exists() else None
         ent_raw = verifier.loads_strict(Path(pargs.enterprise_key).read_text(encoding="utf-8"))
@@ -344,6 +349,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             slots_dir=Path(pargs.slots_dir) if pargs.slots_dir else None,
             active_link=Path(pargs.active_link) if pargs.active_link else None,
             healthcheck_cmd=shlex.split(pargs.healthcheck_cmd) if pargs.healthcheck_cmd else None,
+            state_only=pargs.state_only,
+            sealed=pargs.sealed,
         )
         print(msg)
         return code
