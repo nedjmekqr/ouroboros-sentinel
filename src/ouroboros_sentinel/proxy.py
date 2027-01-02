@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import socketserver
@@ -273,6 +274,128 @@ def compute_tree_digest(root: Path, *, reject_pyc: bool = False, exclude_paths: 
     records.sort()
     payload = ("ouroboros-tree-v1\x00" + "\n".join(records)).encode("utf-8")
     return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def stage_and_verify_directory_tree(
+    src_root: Path,
+    staged_root: Path,
+    expected_tree_sha256: str,
+) -> Tuple[bool, List[Path]]:
+    """Single-pass O_NOFOLLOW read + SHA-256 measurement + sealed staging for directory_tree."""
+    root_res = src_root.resolve()
+    if not root_res.is_dir():
+        raise LockfileIntegrityError(f"Pinned tree root is not a directory: {src_root}", sealed_code=14)
+    staged_root.mkdir(parents=True, exist_ok=True)
+
+    records: List[str] = []
+    has_native_ext = False
+    staged_dirs: List[Path] = [staged_root]
+
+    for dirpath, dirnames, filenames in os.walk(root_res, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        rel_dir = dp.relative_to(root_res)
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            cand = dp / d
+            if _is_junction(cand):
+                raise LockfileIntegrityError(f"Junction point rejected in measured tree: {cand}", sealed_code=14)
+            if d in _IGNORED_TREE_DIRS:
+                if cand.is_symlink():
+                    raise LockfileIntegrityError(f"Symlink masquerading as ignored dir rejected: {cand}", sealed_code=14)
+                if d == "__pycache__":
+                    raise LockfileIntegrityError(f"Sealed mode rejected pre-existing bytecode directory: {cand}", sealed_code=14)
+                if d == ".git":
+                    _verify_inert_git_dir(cand)
+                continue
+            sub_dst = staged_root / rel_dir / d
+            if cand.is_symlink():
+                try:
+                    target_res = cand.resolve(strict=True)
+                    rel_target = target_res.relative_to(root_res)
+                except Exception as exc:
+                    raise LockfileIntegrityError(f"Escaping directory symlink rejected: {cand} ({exc})", sealed_code=14) from exc
+                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                    raise LockfileIntegrityError(f"Directory symlink targeting ignored dir rejected: {cand}", sealed_code=14)
+                rel = unicodedata.normalize("NFC", cand.relative_to(root_res).as_posix())
+                if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                raw_link = os.readlink(cand)
+                link_tgt = unicodedata.normalize("NFC", raw_link.replace("\\", "/"))
+                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                lbytes = link_tgt.encode("utf-8")
+                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                os.symlink(raw_link, sub_dst, target_is_directory=True)
+                continue
+            sub_dst.mkdir(parents=True, exist_ok=True)
+            staged_dirs.append(sub_dst)
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
+                if fn.endswith((".pyc", ".pyo")):
+                    raise LockfileIntegrityError(f"Sealed mode rejected bytecode file: {dp / fn}", sealed_code=14)
+                continue
+            fp = dp / fn
+            dst_fp = staged_root / rel_dir / fn
+            if fp.suffix.lower() in (".so", ".pyd", ".dylib"):
+                has_native_ext = True
+            rel = unicodedata.normalize("NFC", fp.relative_to(root_res).as_posix())
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target_res = fp.resolve(strict=True)
+                    rel_target = target_res.relative_to(root_res)
+                except Exception as exc:
+                    raise LockfileIntegrityError(f"Escaping file symlink rejected: {fp} ({exc})", sealed_code=14) from exc
+                if any(part in _IGNORED_TREE_DIRS for part in rel_target.parts):
+                    raise LockfileIntegrityError(f"File symlink targeting ignored dir rejected: {fp}", sealed_code=14)
+                if any(ch in rel for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in path: {rel!r}", sealed_code=14)
+                raw_link = os.readlink(fp)
+                link_tgt = unicodedata.normalize("NFC", raw_link.replace("\\", "/"))
+                if any(ch in link_tgt for ch in ("\x00", "\n", "\r")):
+                    raise LockfileIntegrityError(f"Invalid control character in symlink target: {link_tgt!r}", sealed_code=14)
+                lbytes = link_tgt.encode("utf-8")
+                records.append(f"{rel}\x00L\x000000\x00{len(lbytes)}\x00{hashlib.sha256(lbytes).hexdigest()}")
+                os.symlink(raw_link, dst_fp)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
+            if st.st_mode & 0o6000:
+                raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {fp}", sealed_code=14)
+
+            s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            sfd = os.open(str(fp), s_flags)
+            try:
+                fst_s = os.fstat(sfd)
+                if not stat.S_ISREG(fst_s.st_mode):
+                    raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
+                if fst_s.st_mode & 0o6000:
+                    raise LockfileIntegrityError(f"Setuid/setgid file rejected in tree: {fp}", sealed_code=14)
+                h_file = hashlib.sha256()
+                total_bytes = 0
+                with dst_fp.open("wb") as out_fh:
+                    while True:
+                        chunk = os.read(sfd, 65536)
+                        if not chunk:
+                            break
+                        h_file.update(chunk)
+                        total_bytes += len(chunk)
+                        out_fh.write(chunk)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+            finally:
+                os.close(sfd)
+            os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
+            records.append(f"{rel}\x00F\x000000\x00{total_bytes}\x00{h_file.hexdigest()}")
+
+    records.sort()
+    single_pass_digest = "sha256:" + hashlib.sha256(("ouroboros-tree-v1\x00" + "\n".join(records)).encode("utf-8")).hexdigest()
+    if single_pass_digest != expected_tree_sha256:
+        raise LockfileIntegrityError("TOCTOU detected: directory_tree changed between measurement and single-pass staging", sealed_code=14)
+    return has_native_ext, staged_dirs
 
 
 def compute_python_dist_digest(pkg_name: str) -> str:
@@ -702,6 +825,9 @@ def verify_startup_passport_with_statement(
     now: Optional[float] = None,
     init_revocation_state: bool = False,
     rules_manifest_path: Optional[str] = None,
+    monotonic_state_cmd: Optional[List[str]] = None,
+    require_monotonic_witness: bool = False,
+    require_key_roles: bool = False,
 ) -> Tuple[int, str, Optional[Dict[str, Any]]]:
     """Fail-closed DSSE Trust Passport startup verification."""
     if not require_dsse:
@@ -739,6 +865,9 @@ def verify_startup_passport_with_statement(
         exit_profile=exit_profile,
         init_revocation_state=init_revocation_state,
         rules_manifest=rules_manifest,
+        monotonic_state_cmd=monotonic_state_cmd,
+        require_monotonic_witness=require_monotonic_witness,
+        require_key_roles=require_key_roles,
     )
     return code, msg, stmt
 
@@ -1028,7 +1157,7 @@ class SentinelFirewallState:
                     "approved_digest": app_digest,
                     "reason": qreason,
                     "quarantined_at": int(time.time()),
-                    "policy_version": "OS-SEALED-01/1.2",
+                    "policy_version": "OS-SEALED-01/1.3",
                     "reintegration_requires": "signed_enterprise_approval_or_operator_clear",
                 }
                 self.fatal_exit_code = 17
@@ -1552,6 +1681,9 @@ def run_http_proxy(
     pin_mode: str = "auto",
     quarantine_state: Optional[str] = None,
     clear_quarantine: bool = False,
+    monotonic_state_cmd: Optional[List[str]] = None,
+    require_monotonic_witness: bool = False,
+    require_key_roles: bool = False,
     err_out: Optional[TextIO] = None,
 ) -> int:
     cerr = err_out or sys.stderr
@@ -1593,6 +1725,9 @@ def run_http_proxy(
         exit_profile=exit_profile,
         init_revocation_state=init_revocation_state,
         rules_manifest_path=rules_manifest,
+        monotonic_state_cmd=monotonic_state_cmd,
+        require_monotonic_witness=require_monotonic_witness,
+        require_key_roles=require_key_roles,
     )
     if p_code != 0:
         cerr.write(f"[OUROBOROS PASSPORT GATE BLOCKED] {p_msg}\n")
@@ -1731,6 +1866,9 @@ def run_stdio_proxy(
     rules_manifest: Optional[str] = None,
     quarantine_state: Optional[str] = None,
     clear_quarantine: bool = False,
+    monotonic_state_cmd: Optional[List[str]] = None,
+    require_monotonic_witness: bool = False,
+    require_key_roles: bool = False,
     client_in: Optional[TextIO] = None,
     client_out: Optional[TextIO] = None,
     err_out: Optional[TextIO] = None,
@@ -1770,6 +1908,9 @@ def run_stdio_proxy(
         exit_profile=exit_profile,
         init_revocation_state=init_revocation_state,
         rules_manifest_path=rules_manifest,
+        monotonic_state_cmd=monotonic_state_cmd,
+        require_monotonic_witness=require_monotonic_witness,
+        require_key_roles=require_key_roles,
     )
     if p_code != 0:
         cerr.write(f"[OUROBOROS PASSPORT GATE BLOCKED] {p_msg}\n")
@@ -1914,55 +2055,11 @@ def run_stdio_proxy(
             elif measured_impl.get("mode") == "directory_tree" and measured_impl.get("root"):
                 src_root = Path(str(measured_impl["root"])).resolve()
                 staged_root = tmp_root / "sealed_tree"
-                staged_root.mkdir(parents=True, exist_ok=True)
-                has_native_ext = False
-                staged_dirs: List[Path] = [staged_root]
-                for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
-                    dp = Path(dirpath)
-                    rel_dir = dp.relative_to(src_root)
-                    if any(part in _IGNORED_TREE_DIRS for part in rel_dir.parts):
-                        dirnames[:] = []
-                        continue
-                    dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_TREE_DIRS)
-                    for d in dirnames:
-                        sub_src = dp / d
-                        sub_dst = staged_root / rel_dir / d
-                        if sub_src.is_symlink():
-                            os.symlink(os.readlink(sub_src), sub_dst, target_is_directory=True)
-                        else:
-                            sub_dst.mkdir(parents=True, exist_ok=True)
-                            staged_dirs.append(sub_dst)
-                    for fn in sorted(filenames):
-                        if fn in _IGNORED_TREE_FILES or fn.endswith((".pyc", ".pyo")):
-                            continue
-                        fp = dp / fn
-                        dst_fp = staged_root / rel_dir / fn
-                        if fp.suffix.lower() in (".so", ".pyd", ".dylib"):
-                            has_native_ext = True
-                        if fp.is_symlink():
-                            os.symlink(os.readlink(fp), dst_fp)
-                        else:
-                            s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-                            sfd = os.open(str(fp), s_flags)
-                            try:
-                                fst_s = os.fstat(sfd)
-                                if not stat.S_ISREG(fst_s.st_mode):
-                                    raise LockfileIntegrityError(f"Non-regular file in sealed tree: {fp}", sealed_code=14)
-                                data_chunks: List[bytes] = []
-                                while True:
-                                    c = os.read(sfd, 65536)
-                                    if not c:
-                                        break
-                                    data_chunks.append(c)
-                            finally:
-                                os.close(sfd)
-                            with dst_fp.open("wb") as out_fh:
-                                for c in data_chunks:
-                                    out_fh.write(c)
-                                out_fh.flush()
-                            os.chmod(dst_fp, 0o500 if (fst_s.st_mode & 0o111) else 0o400)
-                if compute_tree_digest(staged_root, reject_pyc=True) != measured_impl.get("tree_sha256"):
-                    raise LockfileIntegrityError("TOCTOU detected: directory_tree changed between measurement and staging", sealed_code=14)
+                has_native_ext, staged_dirs = stage_and_verify_directory_tree(
+                    src_root,
+                    staged_root,
+                    str(measured_impl.get("tree_sha256") or ""),
+                )
                 for sd in reversed(staged_dirs):
                     try:
                         os.chmod(sd, 0o500)
@@ -2177,6 +2274,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--enterprise-approval", default=None, help="Path to Enterprise Deployment Approval DSSE JSON")
     p.add_argument("--revocation-state", default=None, help="Path to persistent revocation HWM JSON")
     p.add_argument("--init-revocation-state", action="store_true", help="Explicitly initialize a new revocation HWM file when absent")
+    p.add_argument("--monotonic-state-cmd", default=None, help="Optional external/TPM monotonic state command supporting 'read' and 'write'")
+    p.add_argument("--require-monotonic-witness", action="store_true", help="Fail closed (Exit 22) if --monotonic-state-cmd is omitted")
+    p.add_argument("--require-key-roles", action="store_true", help="Require explicit ouroboros_role JWK metadata on vendor and enterprise keys")
     p.add_argument("--rules-manifest", default=None, help="Optional path to signed rules-manifest.json")
     p.add_argument("--freshness-policy", choices=("legacy", "sealed-72h"), default="legacy")
     p.add_argument("--allow-degraded", action="store_true")
@@ -2191,6 +2291,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     pargs = p.parse_args(argv)
 
     eff_exit = "sealed" if pargs.sealed else pargs.exit_profile
+    mono_cmd = shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None
     if pargs.sealed and pargs.inherit_unsafe_env:
         sys.stderr.write("[OUROBOROS SEALED POLICY] --inherit-unsafe-env is prohibited under --sealed.\n")
         return 16
@@ -2229,6 +2330,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             pin_mode=pargs.pin_mode,
             quarantine_state=pargs.quarantine_state,
             clear_quarantine=pargs.clear_quarantine,
+            monotonic_state_cmd=mono_cmd,
+            require_monotonic_witness=pargs.require_monotonic_witness,
+            require_key_roles=pargs.require_key_roles,
         )
 
     cmd = list(pargs.command)
@@ -2266,6 +2370,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         rules_manifest=pargs.rules_manifest,
         quarantine_state=pargs.quarantine_state,
         clear_quarantine=pargs.clear_quarantine,
+        monotonic_state_cmd=mono_cmd,
+        require_monotonic_witness=pargs.require_monotonic_witness,
+        require_key_roles=pargs.require_key_roles,
     )
 
 

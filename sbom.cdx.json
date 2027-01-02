@@ -4,7 +4,7 @@
   "serialNumber": "urn:uuid:5e1d8c20-9a4e-4b3a-8c2f-311200000001",
   "version": 1,
   "metadata": {
-    "timestamp": "2027-01-01T23:00:00Z",
+    "timestamp": "2027-01-02T01:00:00Z",
     "properties": [
       {
         "name": "ouroboros:pypi:required_runtime_dependencies",
@@ -14,8 +14,8 @@
     "component": {
       "type": "application",
       "name": "ouroboros-sentinel",
-      "version": "3.12.3",
-      "purl": "pkg:pypi/ouroboros-sentinel@3.12.3",
+      "version": "3.12.4",
+      "purl": "pkg:pypi/ouroboros-sentinel@3.12.4",
       "description": "Zero-dependency official Ouroboros Sentinel MCP thin client, local stdio/HTTP Rug-Pull Firewall (sentinel-proxy), OS-SEALED-01 air-gapped DSSE/ES256 verifier, and SARIF 2.1.0 GitHub Action.",
       "licenses": [
         {

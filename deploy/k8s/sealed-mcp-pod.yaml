@@ -15,7 +15,8 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.3
+      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified Ouroboros Sentinel OCI image digest
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -40,7 +41,8 @@ spec:
         - --revocation-state
         - /state/revocation-hwm.json
         - --expected-artifact-sha256
-        - e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        # EXAMPLE PLACEHOLDER DIGEST — replace with your verified MCP server artifact sha256
+        - 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
         - --sealed
       volumeMounts:
         - name: trust-material
@@ -53,7 +55,8 @@ spec:
           mountPath: /state
   containers:
     - name: ouroboros-proxy
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.3
+      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified Ouroboros Sentinel OCI image digest
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -86,7 +89,8 @@ spec:
         - --quarantine-state
         - /state/quarantine-state.json
         - --pin-target
-        - oci_image:registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        # EXAMPLE PLACEHOLDER DIGEST — replace with your verified MCP server OCI image digest
+        - oci_image:registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       ports:
         - containerPort: 8787
       volumeMounts:
@@ -101,8 +105,8 @@ spec:
         - name: mcp-uds
           mountPath: /run/mcp
     - name: mcp-server
-      # Replace digest with your verified OCI image digest matching --pin-target above
-      image: registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+      # EXAMPLE PLACEHOLDER DIGEST — replace with your verified OCI image digest matching --pin-target above
+      image: registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -138,7 +142,11 @@ spec:
       app: sealed-mcp-workload
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    - ports:
+    - from:
+        - podSelector:
+            matchLabels:
+              ouroboros.dev/mcp-client: "allowed"
+      ports:
         - protocol: TCP
           port: 8787
   egress: []

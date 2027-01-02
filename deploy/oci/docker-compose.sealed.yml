@@ -4,6 +4,7 @@ services:
       context: ../..
       dockerfile: Dockerfile
     user: "10040:10040"
+    network_mode: "none"
     read_only: true
     cap_drop: ["ALL"]
     security_opt:
@@ -15,8 +16,7 @@ services:
     entrypoint: ["sentinel-proxy"]
     command:
       - --listen
-      - 0.0.0.0:8787
-      - --allow-non-loopback
+      - unix:///run/ouroboros/proxy.sock
       - --upstream
       - unix:///run/mcp/backend.sock
       - --lock
@@ -37,27 +37,26 @@ services:
       - --quarantine-state
       - /var/lib/ouroboros/state/quarantine-state.json
       - --pin-target
-      - oci_image:registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-    ports:
-      - "127.0.0.1:8787:8787"
+      # EXAMPLE PLACEHOLDER DIGEST — replace with your actual verified OCI image manifest sha256
+      - oci_image:registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
       - ./trust:/var/lib/ouroboros/trust:ro
       - ./state:/var/lib/ouroboros/state:rw
       - ./mcp-lock.json:/etc/ouroboros/mcp-lock.json:ro
+      - ./proxy-sock:/run/ouroboros:rw
       - mcp-uds:/run/mcp
 
   mcp-backend:
-    # Replace digest with your verified OCI image digest matching --pin-target above
-    image: registry.local/mcp/server@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    # EXAMPLE PLACEHOLDER DIGEST — replace with your verified OCI image digest matching --pin-target above
+    image: registry.local/mcp/server@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
     user: "10041:10041"
     network_mode: "none"
     read_only: true
     cap_drop: ["ALL"]
     security_opt:
       - no-new-privileges:true
-      - seccomp:./seccomp-mcp-strict.json
       - seccomp:./seccomp-mcp-strict.json
     pids_limit: 128
     mem_limit: 512m

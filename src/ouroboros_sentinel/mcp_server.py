@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = "ouroboros-sentinel"
-SERVER_VERSION = "3.12.3"
+SERVER_VERSION = "3.12.4"
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 DEFAULT_EDGE_URL = "https://api.ouroboros-sentinel.dev"

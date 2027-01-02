@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `v3.12.x` (Current Release — `OS-SEALED-01` Rev 1.2 + DSSE / in-toto v1 + 17-Rule `ORS-1.1` Engine) | Yes |
+| `v3.12.x` (Current Release — `OS-SEALED-01` Rev 1.3 + DSSE / in-toto v1 + 17-Rule `ORS-1.1` Engine) | Yes |
 | `v3.11.x` | Security fixes only |
 | `v3.10.x` | Security fixes only |
 | `< 3.10` | No |

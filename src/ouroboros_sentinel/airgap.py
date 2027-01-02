@@ -20,6 +20,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unicodedata
 from typing import Any
@@ -233,8 +234,12 @@ def verify_airgap_bundle(
     now: float | None = None,
     init_revocation_state: bool = False,
     monotonic_state_cmd: list[str] | None = None,
+    require_monotonic_witness: bool = False,
+    require_key_roles: bool = False,
 ) -> tuple[int, str]:
     """Verify a .osb.tar.gz (or directory) air-gap bundle strictly in memory without extractall()."""
+    if require_monotonic_witness and not monotonic_state_cmd:
+        return 22, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd"
     try:
         jwks = verifier.loads_strict(jwks_path.read_text(encoding="utf-8"))
         ent_jwks = None
@@ -296,7 +301,13 @@ def verify_airgap_bundle(
     if exit_profile == "sealed" and ent_jwks is None:
         return 23, "ENTERPRISE_APPROVAL_REQUIRED: sealed air-gap verification requires --enterprise-key"
     manifest_trust = ent_jwks if ent_jwks is not None else jwks
-    ok, err, m_stmt, _, _, m_kid, _ = verifier.verify_dsse_envelope(manifest_dsse, manifest_trust)
+    manifest_role = "enterprise_approval" if ent_jwks is not None else "vendor_attestation"
+    ok, err, m_stmt, _, _, m_kid, _ = verifier.verify_dsse_envelope(
+        manifest_dsse,
+        manifest_trust,
+        expected_role=manifest_role,
+        require_role=require_key_roles,
+    )
     if not ok or m_stmt is None:
         return (11 if exit_profile == "sealed" else 2), f"MANIFEST_SIGNATURE_INVALID: {err}"
     if m_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/airgap-bundle/v1":
@@ -362,6 +373,8 @@ def verify_airgap_bundle(
         init_revocation_state=init_revocation_state,
         rules_manifest=rules_manifest,
         monotonic_state_cmd=monotonic_state_cmd,
+        require_monotonic_witness=require_monotonic_witness,
+        require_key_roles=require_key_roles,
     )
     if code != 0 or stmt is None:
         return code, msg
@@ -387,10 +400,15 @@ def _verify_multi_sig_dsse(
     *,
     min_distinct_kids: int = 2,
     revoked_kids: set[str] | None = None,
+    require_key_roles: bool = False,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if not isinstance(envelope, dict) or not isinstance(jwks, dict):
         return False, "malformed DSSE or JWKS", None
-    keys_by_kid, jwks_err, _ = verifier._index_jwks_strict(jwks, expected_role="break_glass")
+    keys_by_kid, jwks_err, _ = verifier._index_jwks_strict(
+        jwks,
+        expected_role="break_glass",
+        require_role=require_key_roles,
+    )
     if keys_by_kid is None:
         return False, jwks_err, None
     pt = envelope.get("payloadType")
@@ -432,6 +450,55 @@ def _verify_multi_sig_dsse(
     return True, "OK", stmt
 
 
+def _restore_active_slot_link(
+    active_link: Path,
+    *,
+    installed_target: Path,
+    previous_target: str | None,
+) -> None:
+    """Restore the exact pre-promotion active-link state after a failed commit.
+
+    ``previous_target is None`` means the active link did not exist before this
+    promotion. In that case rollback removes the newly installed symlink rather
+    than leaving the failed candidate active.
+    """
+    if not active_link.is_symlink():
+        raise RuntimeError("active-link changed or disappeared before rollback")
+    if os.readlink(active_link) != str(installed_target):
+        raise RuntimeError("active-link target changed before rollback; refusing to overwrite it")
+
+    if previous_target is None:
+        active_link.unlink()
+        return
+
+    rollback_link = active_link.parent / (
+        f".{active_link.name}.rollback.{os.getpid()}.{time.time_ns()}"
+    )
+    try:
+        os.symlink(previous_target, str(rollback_link), target_is_directory=True)
+        os.replace(str(rollback_link), str(active_link))
+    finally:
+        rollback_link.unlink(missing_ok=True)
+
+
+def _restore_state_file(state_path: Path, previous_bytes: bytes | None) -> None:
+    """Restore pre-promotion state_out bytes or unlink if this was a first-time install."""
+    if previous_bytes is None:
+        state_path.unlink(missing_ok=True)
+        return
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.rb.", dir=str(state_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(previous_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, state_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def verify_promotion_transition(
     candidate_state: dict[str, Any],
     current_state: dict[str, Any] | None,
@@ -444,6 +511,8 @@ def verify_promotion_transition(
     init_promotion: bool = False,
     now: float | None = None,
     monotonic_state_cmd: list[str] | None = None,
+    require_monotonic_witness: bool = False,
+    require_key_roles: bool = False,
     slots_dir: Path | None = None,
     active_link: Path | None = None,
     healthcheck_cmd: list[str] | None = None,
@@ -452,10 +521,17 @@ def verify_promotion_transition(
     now_ts = time.time() if now is None else float(now)
     if state_out_path is None:
         return 22, "STATE_MISSING: --state-out is required for durable promotion state persistence"
+    if require_monotonic_witness and not monotonic_state_cmd:
+        return 22, "STATE_MONOTONIC_WITNESS_REQUIRED: --require-monotonic-witness requires --monotonic-state-cmd"
     if enterprise_jwks is None or candidate_envelope is None:
         return 11, "PROMOTION_SIGNATURE_INVALID: --candidate must be a DSSE envelope verified against --enterprise-key"
 
-    ok, err, stmt, _, _, _, _ = verifier.verify_dsse_envelope(candidate_envelope, enterprise_jwks)
+    ok, err, stmt, _, _, _, _ = verifier.verify_dsse_envelope(
+        candidate_envelope,
+        enterprise_jwks,
+        expected_role="enterprise_approval",
+        require_role=require_key_roles,
+    )
     if not ok or stmt is None:
         return 11 if "SIGNATURE" in err else 12, f"PROMOTION_SIGNATURE_INVALID: {err}"
     if stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
@@ -476,14 +552,21 @@ def verify_promotion_transition(
 
     disk_cur: dict[str, Any] | None = None
     disk_used_bg_ids: set[str] = set()
+    prev_state_bytes: bytes | None = None
     if state_out_path.exists():
         if init_promotion:
             return 15, f"ANTI_ROLLBACK_VIOLATION: cannot --init-promotion when durable --state-out ({state_out_path}) already exists"
         try:
-            disk_env = verifier.loads_strict(state_out_path.read_text(encoding="utf-8"))
+            prev_state_bytes = state_out_path.read_bytes()
+            disk_env = verifier.loads_strict(prev_state_bytes.decode("utf-8"))
         except Exception as exc:
             return 22, f"STATE_CORRUPT: unreadable durable promotion state ({exc})"
-        d_ok, d_err, d_stmt, _, _, _, _ = verifier.verify_dsse_envelope(disk_env, enterprise_jwks)
+        d_ok, d_err, d_stmt, _, _, _, _ = verifier.verify_dsse_envelope(
+            disk_env,
+            enterprise_jwks,
+            expected_role="enterprise_approval",
+            require_role=require_key_roles,
+        )
         if not d_ok or d_stmt is None:
             return 11 if "SIGNATURE" in d_err else 12, f"PROMOTION_SIGNATURE_INVALID: durable state_out_path invalid ({d_err})"
         if d_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
@@ -496,7 +579,12 @@ def verify_promotion_transition(
 
     cur: dict[str, Any] | None = None
     if current_envelope is not None:
-        c_ok, c_err, c_stmt, _, _, _, _ = verifier.verify_dsse_envelope(current_envelope, enterprise_jwks)
+        c_ok, c_err, c_stmt, _, _, _, _ = verifier.verify_dsse_envelope(
+            current_envelope,
+            enterprise_jwks,
+            expected_role="enterprise_approval",
+            require_role=require_key_roles,
+        )
         if not c_ok or c_stmt is None:
             return 11 if "SIGNATURE" in c_err else 12, f"PROMOTION_SIGNATURE_INVALID: current state invalid ({c_err})"
         if c_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/promotion-state/v1":
@@ -600,7 +688,12 @@ def verify_promotion_transition(
                 return 15, f"ANTI_ROLLBACK_VIOLATION: release_sequence {c_rel} < HWM {max(o_rel, o_min_rel)}"
             if not break_glass_envelope:
                 return 25, "RECOVERY_AUTH_INVALID: break-glass downgrade requires signed recovery authorization"
-            bg_ok, bg_err, bg_stmt = _verify_multi_sig_dsse(break_glass_envelope, enterprise_jwks, min_distinct_kids=2)
+            bg_ok, bg_err, bg_stmt = _verify_multi_sig_dsse(
+                break_glass_envelope,
+                enterprise_jwks,
+                min_distinct_kids=2,
+                require_key_roles=require_key_roles,
+            )
             if not bg_ok or bg_stmt is None:
                 return 25, f"RECOVERY_AUTH_INVALID: {bg_err}"
             if bg_stmt.get("predicateType") != "https://ouroboros-sentinel.dev/schemas/break-glass/v1":
@@ -655,7 +748,53 @@ def verify_promotion_transition(
             if hc.returncode != 0:
                 return 16, f"SLOT_HEALTHCHECK_FAILED: leaving prior active slot untouched (rc={hc.returncode})"
 
+    # Pre-commit validation: verify active_link is symlink or absent before mutating anything
+    prev_link_target: str | None = None
+    switched_link = False
+    if target_slot is not None and active_link is not None:
+        try:
+            if active_link.is_symlink():
+                prev_link_target = os.readlink(active_link)
+            elif os.path.lexists(active_link):
+                return 22, f"SLOT_SWITCH_FAILED: active-link path exists but is not a symlink ({active_link})"
+
+            active_link.parent.mkdir(parents=True, exist_ok=True)
+            tmp_link = active_link.parent / (
+                f".{active_link.name}.tmp.{os.getpid()}.{time.time_ns()}"
+            )
+            try:
+                os.symlink(str(target_slot), str(tmp_link), target_is_directory=True)
+                os.replace(str(tmp_link), str(active_link))
+                switched_link = True
+            finally:
+                tmp_link.unlink(missing_ok=True)
+        except Exception as exc:
+            return 22, f"SLOT_SWITCH_FAILED: {exc}"
+
+    try:
+        verifier.atomic_write_json(state_out_path, candidate_envelope)
+    except Exception as exc:
+        rollback_error: str | None = None
+        if switched_link and active_link is not None and target_slot is not None:
+            try:
+                _restore_active_slot_link(
+                    active_link,
+                    installed_target=target_slot,
+                    previous_target=prev_link_target,
+                )
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+        if rollback_error is not None:
+            return 22, (
+                f"STATE_PERSISTENCE_FAILED: {exc}; "
+                f"ACTIVE_LINK_ROLLBACK_FAILED: {rollback_error}"
+            )
+        if switched_link:
+            return 22, f"STATE_PERSISTENCE_FAILED: {exc}; active slot restored"
+        return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
+
     if monotonic_state_cmd:
+        witness_err: str | None = None
         try:
             hw_w = subprocess.run(
                 [*monotonic_state_cmd, "write"],
@@ -676,36 +815,28 @@ def verify_promotion_transition(
                 timeout=15,
                 check=False,
             )
+            if hw_w.returncode != 0:
+                witness_err = f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
         except Exception as exc:
-            return 22, f"STATE_MONOTONIC_CMD_FAILED: {exc}"
-        if hw_w.returncode != 0:
-            return 22, f"STATE_MONOTONIC_CMD_FAILED: write exited {hw_w.returncode}: {hw_w.stderr.strip()}"
+            witness_err = f"STATE_MONOTONIC_CMD_FAILED: {exc}"
 
-    prev_link_target: str | None = None
-    switched_link = False
-    if target_slot is not None and active_link is not None:
-        try:
-            if active_link.is_symlink():
-                prev_link_target = os.readlink(active_link)
-            active_link.parent.mkdir(parents=True, exist_ok=True)
-            tmp_link = active_link.parent / f".{active_link.name}.tmp.{os.getpid()}"
-            tmp_link.unlink(missing_ok=True)
-            os.symlink(str(target_slot), str(tmp_link), target_is_directory=True)
-            os.replace(str(tmp_link), str(active_link))
-            switched_link = True
-        except Exception as exc:
-            return 22, f"SLOT_SWITCH_FAILED: {exc}"
-
-    try:
-        verifier.atomic_write_json(state_out_path, candidate_envelope)
-    except Exception as exc:
-        if switched_link and active_link is not None and prev_link_target is not None:
+        if witness_err is not None:
+            rb_errs: list[str] = []
             try:
-                rb_link = active_link.parent / f".{active_link.name}.rb.{os.getpid()}"
-                rb_link.unlink(missing_ok=True)
-                os.symlink(prev_link_target, str(rb_link), target_is_directory=True)
-                os.replace(str(rb_link), str(active_link))
-            except Exception:
-                pass
-        return 22, f"STATE_PERSISTENCE_FAILED: {exc}"
+                _restore_state_file(state_out_path, prev_state_bytes)
+            except Exception as state_rb_exc:
+                rb_errs.append(f"STATE_ROLLBACK_FAILED: {state_rb_exc}")
+            if switched_link and active_link is not None and target_slot is not None:
+                try:
+                    _restore_active_slot_link(
+                        active_link,
+                        installed_target=target_slot,
+                        previous_target=prev_link_target,
+                    )
+                except Exception as link_rb_exc:
+                    rb_errs.append(f"ACTIVE_LINK_ROLLBACK_FAILED: {link_rb_exc}")
+            if rb_errs:
+                return 22, f"{witness_err}; {'; '.join(rb_errs)}"
+            return 22, f"{witness_err}; active slot and state_out restored"
+
     return 0, f"PROMOTION_VERIFIED: slot={cand['active_slot']} version={cand['active_version']} seq={cand['promotion_sequence']}"

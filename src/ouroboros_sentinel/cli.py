@@ -275,6 +275,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         pv.add_argument("--allow-degraded", action="store_true")
         pv.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
         pv.add_argument("--monotonic-state-cmd", default=None)
+        pv.add_argument("--require-monotonic-witness", action="store_true")
+        pv.add_argument("--require-key-roles", action="store_true")
         pargs = p.parse_args(raw_argv[1:])
         if pargs.action == "export":
             priv_jwk = verifier.loads_strict(Path(pargs.priv_jwk).read_text(encoding="utf-8"))
@@ -299,6 +301,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             exit_profile=pargs.exit_profile,
             init_revocation_state=pargs.init_revocation_state,
             monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
+            require_monotonic_witness=pargs.require_monotonic_witness,
+            require_key_roles=pargs.require_key_roles,
         )
         print(msg)
         return code
@@ -314,6 +318,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--state-out", default=None)
         p.add_argument("--init-promotion", action="store_true")
         p.add_argument("--monotonic-state-cmd", default=None)
+        p.add_argument("--require-monotonic-witness", action="store_true")
+        p.add_argument("--require-key-roles", action="store_true")
         p.add_argument("--slots-dir", default=None)
         p.add_argument("--active-link", default=None)
         p.add_argument("--healthcheck-cmd", default=None)
@@ -333,6 +339,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             state_out_path=Path(pargs.state_out) if pargs.state_out else None,
             init_promotion=pargs.init_promotion,
             monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
+            require_monotonic_witness=pargs.require_monotonic_witness,
+            require_key_roles=pargs.require_key_roles,
             slots_dir=Path(pargs.slots_dir) if pargs.slots_dir else None,
             active_link=Path(pargs.active_link) if pargs.active_link else None,
             healthcheck_cmd=shlex.split(pargs.healthcheck_cmd) if pargs.healthcheck_cmd else None,
@@ -352,6 +360,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--revocation-state", default=None, help="Persistent revocation HWM JSON path (required in sealed mode)")
         p.add_argument("--init-revocation-state", action="store_true")
         p.add_argument("--monotonic-state-cmd", default=None)
+        p.add_argument("--require-monotonic-witness", action="store_true")
+        p.add_argument("--require-key-roles", action="store_true")
         p.add_argument("--rules-manifest", default=None)
         p.add_argument("--sealed", action="store_true", help="Enforce full OS-SEALED-01 policy (default)")
         p.add_argument("--exit-profile", choices=("legacy", "sealed"), default="sealed")
@@ -407,6 +417,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 exit_profile=eff_profile,
                 rules_manifest=rules_manifest,
                 monotonic_state_cmd=shlex.split(pargs.monotonic_state_cmd) if pargs.monotonic_state_cmd else None,
+                require_monotonic_witness=pargs.require_monotonic_witness,
+                require_key_roles=pargs.require_key_roles,
             )
             if code != 0 or not stmt:
                 sys.stderr.write(f"Rejected {pp}: {msg}\n")

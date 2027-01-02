@@ -38,7 +38,7 @@ Deterministic **Python AST (10 checks) + TypeScript/JS (7 checks) = 17-rule (`OR
 
 | Mode | Network Egress | Source Retention | Scope |
 |---|---|---|---|
-| `sentinel-proxy` (`stdio` + Streamable HTTP + UDS Firewall) | **None (0 outbound calls)** | **Zero** (local SHA-256 lockfile + persistent quarantine state) | Supports `stdio`, loopback Streamable HTTP (`--listen 127.0.0.1:8787 --upstream ...`), and POSIX `AF_UNIX` UDS; enforces `--sealed` (`OS-SEALED-01` Rev 1.2) Dual-Trust + typed `--pin-target` (`ouroboros-tree-v1`, `ouroboros-pydist-v1`, `executable_sha256`, `oci_digest`), TOCTOU-hardened sealed staging/`/proc/self/fd` execution, strict duplicate-key/non-finite JSON & batch RPC scrubbing, and cross-restart persistent tool quarantine (`--quarantine-state`) |
+| `sentinel-proxy` (`stdio` + Streamable HTTP + UDS Firewall) | **None (0 outbound calls)** | **Zero** (local SHA-256 lockfile + persistent quarantine state) | Supports `stdio`, loopback Streamable HTTP (`--listen 127.0.0.1:8787 --upstream ...`), and POSIX `AF_UNIX` UDS; enforces `--sealed` (`OS-SEALED-01` Rev 1.3) Dual-Trust + typed `--pin-target` (`ouroboros-tree-v1`, `ouroboros-pydist-v1`, `executable_sha256`, `oci_digest`), TOCTOU-hardened sealed staging/`/proc/self/fd` execution, strict duplicate-key/non-finite JSON & batch RPC scrubbing, and cross-restart persistent tool quarantine (`--quarantine-state`) |
 | `docs/verify_offline.py` & `ouroboros-sentinel verify` | **None (0 outbound calls)** — verified in CI with `socket.socket` disabled | **Zero** | Explicit 2-tier assurance: `VALID [VENDOR-ONLY-NON-SEALED]` vs `VALID [OS-SEALED-01]` (`--sealed` requiring Enterprise IAK co-signature, canonical zero-pad-bit P-256 JWKS, duplicate-`kid` rejection, `ouroboros.revocations.v2` monotonic HWM `--revocation-state`, 72h freshness, and optional `--monotonic-state-cmd` TPM/HSM witness) |
 | `ouroboros-sentinel --audit` CLI / GitHub Action | **HTTPS TLS 1.3 → `api.ouroboros-sentinel.dev`** (explicit `--allow-edge-upload` required; private GitHub repos blocked by default) | **0-second raw-source retention** (ephemeral RAM only; zero D1/log writes in CLI `ephemeral: true` mode) | Deterministic 17-rule (`ORS-1.1`) Python AST + TS/JS audit & SARIF 2.1.0 output |
 
@@ -84,7 +84,7 @@ Deterministic **Python AST (10 checks) + TypeScript/JS (7 checks) = 17-rule (`OR
 
 ---
 
-## `OS-SEALED-01` Rev 1.2 Air-Gapped Enterprise Assurance & Formal Verification
+## `OS-SEALED-01` Rev 1.3 Air-Gapped Enterprise Assurance & Formal Verification
 
 Full normative specification: [`docs/OS-SEALED-01-SPEC.md`](./docs/OS-SEALED-01-SPEC.md) (`INV-01` through `INV-10`):
 - **Centralized Sealed Gate (`INV-01` / `INV-02`):** Every `--sealed` / `--exit-profile sealed` path (`verify`, `export-github-allowlist`, `airgap-bundle verify`, `sentinel-proxy --sealed`, `docs/verify_offline.py --sealed`) requires Enterprise IAK DSSE co-signing (`enterprise-approval/v1` with mandatory `minimum_revocation_sequence`, vendor PAE + signature binding, canonical zero-pad-bit 43-char base64url P-256 coordinates, and universal duplicate-`kid` rejection).

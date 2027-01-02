@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
@@ -464,9 +465,14 @@ class TestFix01ToFix15(unittest.TestCase):
             )
             cmd = [sys.executable, str(witness_py)]
 
+            t0 = int(time.time())
+            rev1 = _make_rev(self.v_priv, "vendor-v1", 1, t0 - 30)
+            rev2 = _make_rev(self.v_priv, "vendor-v1", 2, t0 - 20, prev_digest=rev1["snapshot_digest"])
+            rev3 = _make_rev(self.v_priv, "vendor-v1", 3, t0 - 10, prev_digest=rev2["snapshot_digest"])
+
             # Init at seq 1
             rc1, msg1, _ = verifier.verify_bundle(
-                self.passport, self.v_jwks, self.rev1, now=self.now,
+                self.passport, self.v_jwks, rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=True,
                 monotonic_state_cmd=cmd, exit_profile="sealed",
@@ -476,25 +482,25 @@ class TestFix01ToFix15(unittest.TestCase):
 
             # FIX-12: Unjustified jump 1 -> 3 without chain_proof -> Exit 15
             rc_jump_bad, msg_jump_bad, _ = verifier.verify_bundle(
-                self.passport, self.v_jwks, self.rev3, now=self.now,
+                self.passport, self.v_jwks, rev3, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, monotonic_state_cmd=cmd, exit_profile="sealed",
             )
             self.assertEqual(rc_jump_bad, 15, msg_jump_bad)
 
             # FIX-12b: Jump 1 -> 3 WITH valid chain_proof=[rev2] -> Exit 0
-            rev3_chained = _make_rev(self.v_priv, "vendor-v1", 3, self.now - 10, prev_digest=self.rev2["snapshot_digest"], chain_proof=[self.rev2])
+            rev3_chained = _make_rev(self.v_priv, "vendor-v1", 3, int(time.time()) - 5, prev_digest=rev2["snapshot_digest"], chain_proof=[rev2])
             rc_jump_ok, msg_jump_ok, _ = verifier.verify_bundle(
-                self.passport, self.v_jwks, rev3_chained, now=self.now,
+                self.passport, self.v_jwks, rev3_chained, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, monotonic_state_cmd=cmd, exit_profile="sealed",
             )
             self.assertEqual(rc_jump_ok, 0, msg_jump_ok)
 
             # FIX-11: Host-level HWM disk restore back to seq 1 detected by monotonic witness (seq 3) -> Exit 15
-            hwm.write_text(json.dumps({"schema": "ouroboros.revocation_hwm.v1", "highest_sequence": 1, "highest_snapshot_digest": self.rev1["snapshot_digest"], "highest_generated_at": self.rev1["generated_at"], "max_observed_utc": float(self.now)}), encoding="utf-8")
+            hwm.write_text(json.dumps({"schema": "ouroboros.revocation_hwm.v1", "highest_sequence": 1, "highest_snapshot_digest": rev1["snapshot_digest"], "highest_generated_at": rev1["generated_at"], "max_observed_utc": float(time.time())}), encoding="utf-8")
             rc_restore, msg_restore, _ = verifier.verify_bundle(
-                self.passport, self.v_jwks, self.rev1, now=self.now + 5,
+                self.passport, self.v_jwks, rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, monotonic_state_cmd=cmd, exit_profile="sealed",
             )
@@ -552,6 +558,292 @@ class TestFix01ToFix15(unittest.TestCase):
             )
             self.assertEqual(c_ok, 0, m_ok)
             self.assertIn("OS-SEALED-01", m_ok)
+
+
+def _can_symlink() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "tgt").mkdir()
+            (p / "lnk").symlink_to(str(p / "tgt"), target_is_directory=True)
+            return True
+    except OSError:
+        return False
+
+
+class TestPromotionSlotRollback(unittest.TestCase):
+    """Regression coverage for failed state persistence and failed witness write rollback."""
+
+    def setUp(self) -> None:
+        self.now = int(time.time())
+        self.ent_priv, self.ent_jwk, _ = _gen_p256("promotion-enterprise")
+        self.jwks = {"keys": [self.ent_jwk]}
+        self.candidate = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": "slot:B", "digest": {"sha256": "b" * 64}}],
+            "predicateType": "https://ouroboros-sentinel.dev/schemas/promotion-state/v1",
+            "predicate": {
+                "promotion_sequence": 1,
+                "release_sequence": 1,
+                "approval_sequence": 1,
+                "active_slot": "B",
+                "active_version": "1.0.1",
+                "minimum_permitted_release_sequence": 1,
+                "last_revocation_sequence": 1,
+            },
+        }
+        self.candidate_envelope = _dsse(self.ent_priv, "promotion-enterprise", self.candidate)
+
+    def _run_failed_promotion(self, root: Path, active_link: Path) -> tuple[int, str]:
+        slots = root / "slots"
+        (slots / "A").mkdir(parents=True, exist_ok=True)
+        (slots / "B").mkdir(parents=True, exist_ok=True)
+        state_out = root / "promotion-state.dsse.json"
+        with mock.patch.object(
+            verifier,
+            "atomic_write_json",
+            side_effect=OSError("injected durable-state write failure"),
+        ):
+            return airgap.verify_promotion_transition(
+                {},
+                None,
+                enterprise_jwks=self.jwks,
+                candidate_envelope=self.candidate_envelope,
+                state_out_path=state_out,
+                init_promotion=True,
+                now=self.now,
+                slots_dir=slots,
+                active_link=active_link,
+            )
+
+    @unittest.skipUnless(_can_symlink(), "OS symlink privilege required (non-privileged Windows)")
+    def test_failed_first_promotion_removes_new_active_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            active = root / "active"
+            rc, msg = self._run_failed_promotion(root, active)
+            self.assertEqual(rc, 22, msg)
+            self.assertFalse(active.is_symlink(), "failed first promotion must not leave the new slot active")
+            self.assertFalse(active.exists())
+
+    @unittest.skipUnless(_can_symlink(), "OS symlink privilege required (non-privileged Windows)")
+    def test_failed_promotion_restores_previous_active_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            slots = root / "slots"
+            (slots / "A").mkdir(parents=True)
+            (slots / "B").mkdir()
+            active = root / "active"
+            active.symlink_to(str(slots / "A"), target_is_directory=True)
+            rc, msg = self._run_failed_promotion(root, active)
+            self.assertEqual(rc, 22, msg)
+            self.assertTrue(active.is_symlink())
+            self.assertEqual(os.readlink(active), str(slots / "A"))
+
+    def test_existing_non_symlink_active_path_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            active = root / "active"
+            active.write_text("operator-owned marker", encoding="utf-8")
+            slots = root / "slots"
+            (slots / "A").mkdir(parents=True, exist_ok=True)
+            (slots / "B").mkdir()
+            rc, msg = airgap.verify_promotion_transition(
+                {}, None, enterprise_jwks=self.jwks,
+                candidate_envelope=self.candidate_envelope,
+                state_out_path=root / "promotion-state.dsse.json",
+                init_promotion=True, now=self.now, slots_dir=slots, active_link=active,
+            )
+            self.assertEqual(rc, 22, msg)
+            self.assertEqual(active.read_text(encoding="utf-8"), "operator-owned marker")
+
+    def test_failed_monotonic_witness_write_rolls_back_state_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_out = root / "promotion-state.dsse.json"
+            witness_file = root / "prom_witness.json"
+            witness_py = root / "fail_witness.py"
+            witness_py.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"wf = Path(r'{witness_file}')\n"
+                "if sys.argv[1] == 'read':\n"
+                "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            rc, msg = airgap.verify_promotion_transition(
+                {}, None, enterprise_jwks=self.jwks,
+                candidate_envelope=self.candidate_envelope,
+                state_out_path=state_out, init_promotion=True, now=self.now,
+                monotonic_state_cmd=[sys.executable, str(witness_py)],
+            )
+            self.assertEqual(rc, 22, msg)
+            self.assertIn("active slot and state_out restored", msg)
+            self.assertFalse(state_out.exists())
+
+            # Also verify non-init upgrade (seq 1 -> seq 2) restores exact pre-existing state_out bytes on witness failure
+            rc_init, msg_init = airgap.verify_promotion_transition(
+                {}, None, enterprise_jwks=self.jwks,
+                candidate_envelope=self.candidate_envelope,
+                state_out_path=state_out, init_promotion=True, now=self.now,
+            )
+            self.assertEqual(rc_init, 0, msg_init)
+            pre_bytes = state_out.read_bytes()
+            cand2 = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": "slot:A", "digest": {"sha256": "a" * 64}}],
+                "predicateType": "https://ouroboros-sentinel.dev/schemas/promotion-state/v1",
+                "predicate": {
+                    "promotion_sequence": 2,
+                    "release_sequence": 2,
+                    "approval_sequence": 2,
+                    "active_slot": "A",
+                    "active_version": "1.0.2",
+                    "minimum_permitted_release_sequence": 2,
+                    "last_revocation_sequence": 1,
+                },
+            }
+            cand2_env = _dsse(self.ent_priv, "promotion-enterprise", cand2)
+            rc_upg, msg_upg = airgap.verify_promotion_transition(
+                {}, None, enterprise_jwks=self.jwks,
+                candidate_envelope=cand2_env,
+                state_out_path=state_out, init_promotion=False, now=self.now,
+                monotonic_state_cmd=[sys.executable, str(witness_py)],
+            )
+            self.assertEqual(rc_upg, 22, msg_upg)
+            self.assertIn("active slot and state_out restored", msg_upg)
+            self.assertEqual(state_out.read_bytes(), pre_bytes)
+
+    @unittest.skipUnless(_can_symlink(), "OS symlink privilege required (non-privileged Windows)")
+    def test_failed_monotonic_witness_write_rolls_back_active_link_and_state_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            slots = root / "slots"
+            (slots / "A").mkdir(parents=True)
+            (slots / "B").mkdir()
+            active = root / "active"
+            state_out = root / "promotion-state.dsse.json"
+            witness_file = root / "prom_witness.json"
+            witness_py = root / "fail_witness.py"
+            witness_py.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"wf = Path(r'{witness_file}')\n"
+                "if sys.argv[1] == 'read':\n"
+                "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            rc, msg = airgap.verify_promotion_transition(
+                {}, None, enterprise_jwks=self.jwks,
+                candidate_envelope=self.candidate_envelope,
+                state_out_path=state_out, init_promotion=True, now=self.now,
+                monotonic_state_cmd=[sys.executable, str(witness_py)],
+                slots_dir=slots, active_link=active,
+            )
+            self.assertEqual(rc, 22, msg)
+            self.assertIn("active slot and state_out restored", msg)
+            self.assertFalse(active.is_symlink())
+            self.assertFalse(state_out.exists())
+
+
+class TestRev13Hardening(unittest.TestCase):
+    """Tests for OS-SEALED-01 Rev 1.3: HWM witness rollback, key roles, witness flag, and single-pass staging."""
+
+    def setUp(self) -> None:
+        self.now = int(time.time())
+        self.v_priv, self.v_jwk, _ = _gen_p256("vendor-v1")
+        self.v_jwk_tagged = dict(self.v_jwk, ouroboros_role="vendor_attestation")
+        self.e_priv, self.e_jwk, self.e_priv_jwk = _gen_p256("ent-v1")
+        self.e_jwk_tagged = dict(self.e_jwk, ouroboros_role="enterprise_approval")
+        self.v_jwks = {"keys": [self.v_jwk]}
+        self.v_jwks_tagged = {"keys": [self.v_jwk_tagged]}
+        self.e_jwks = {"keys": [self.e_jwk]}
+        self.e_jwks_tagged = {"keys": [self.e_jwk_tagged]}
+        self.rev1 = _make_rev(self.v_priv, "vendor-v1", 1, self.now - 30)
+        self.passport = _make_passport(self.v_priv, "vendor-v1", self.now)
+        self.approval = airgap.create_enterprise_approval(
+            self.passport,
+            self.e_priv_jwk,
+            approvers=["ciso@acme.corp", "secops@acme.corp"],
+            risk_class="low",
+            minimum_revocation_sequence=1,
+            now=self.now,
+        )
+
+    def test_revocation_hwm_failed_witness_write_rolls_back_local_hwm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            hwm = p / "hwm.json"
+            witness_py = p / "fail_w.py"
+            witness_py.write_text(
+                "import sys\nif sys.argv[1] == 'read':\n    print('{\"revocation_sequence\":0}')\nelse:\n    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            rc, msg, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=time.time(),
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=hwm, init_revocation_state=True,
+                monotonic_state_cmd=[sys.executable, str(witness_py)], exit_profile="sealed",
+            )
+            self.assertEqual(rc, 22, msg)
+            self.assertIn("local HWM restored", msg)
+            self.assertFalse(hwm.exists())
+
+    def test_require_key_roles_and_require_monotonic_witness_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            rc_nw, msg_nw, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=time.time(),
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=p / "hwm1.json", init_revocation_state=True,
+                require_monotonic_witness=True, exit_profile="sealed",
+            )
+            self.assertEqual(rc_nw, 22, msg_nw)
+
+            rc_nr, msg_nr, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks, self.rev1, now=time.time(),
+                enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
+                revocation_state_path=p / "hwm2.json", init_revocation_state=True,
+                require_key_roles=True, exit_profile="sealed",
+            )
+            self.assertEqual(rc_nr, 12, msg_nr)
+
+            rc_ok, msg_ok, _ = verifier.verify_bundle(
+                self.passport, self.v_jwks_tagged, self.rev1, now=time.time(),
+                enterprise_jwks=self.e_jwks_tagged, enterprise_approval=self.approval,
+                revocation_state_path=p / "hwm3.json", init_revocation_state=True,
+                require_key_roles=True, exit_profile="sealed",
+            )
+            self.assertEqual(rc_ok, 0, msg_ok)
+
+    def test_single_pass_directory_tree_staging_toctou_and_equivalence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src_tree"
+            (src / "sub").mkdir(parents=True)
+            (src / "srv.py").write_text("print('ok')\n", encoding="utf-8")
+            (src / "sub" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+            expected = proxy.compute_tree_digest(src, reject_pyc=True)
+
+            staged_ok = root / "staged_ok"
+            has_ext, dirs = proxy.stage_and_verify_directory_tree(src, staged_ok, expected)
+            self.assertFalse(has_ext)
+            self.assertTrue((staged_ok / "srv.py").is_file())
+            self.assertTrue((staged_ok / "sub" / "mod.py").is_file())
+            self.assertGreaterEqual(len(dirs), 2)
+            proxy._make_tree_writable_for_cleanup(staged_ok)
+
+            staged_bad = root / "staged_bad"
+            with self.assertRaises(proxy.LockfileIntegrityError) as ctx:
+                proxy.stage_and_verify_directory_tree(src, staged_bad, "sha256:" + "0" * 64)
+            self.assertEqual(ctx.exception.sealed_code, 14)
+            proxy._make_tree_writable_for_cleanup(staged_bad)
 
 
 if __name__ == "__main__":
