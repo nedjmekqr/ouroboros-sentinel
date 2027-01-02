@@ -66,7 +66,7 @@ class TestProxyAndClientSecurity(unittest.TestCase):
                 proxy.SentinelFirewallState(lock_path=missing, require_lock=True)
             err_buf = io.StringIO()
             rc = proxy.run_stdio_proxy(
-                [sys.executable, str(dummy_srv)],
+                [sys.executable, "-S", str(dummy_srv)],
                 lock_file=str(missing),
                 require_lock=True,
                 err_out=err_buf,
@@ -82,7 +82,7 @@ class TestProxyAndClientSecurity(unittest.TestCase):
                 proxy.SentinelFirewallState(lock_path=bad_lock)
             err_buf = io.StringIO()
             rc = proxy.run_stdio_proxy(
-                [sys.executable, "-c", "pass"],
+                [sys.executable, "-S", "-c", "pass"],
                 lock_file=str(bad_lock),
                 err_out=err_buf,
             )

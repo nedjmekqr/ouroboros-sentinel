@@ -1,8 +1,8 @@
-# OS-SEALED-01 Rev. 1.5 — Sealed Enterprise Engineering Specification
+# OS-SEALED-01 Rev. 1.6 — Sealed Enterprise Engineering Specification
 
 **Document ID:** `OS-SEALED-01`  
 **Revision:** `1.4` (2 January 2027)  
-**Target Implementations:** Ouroboros Sentinel Edge Oracle `v9.10.2+` & Public Client `v3.12.6+`  
+**Target Implementations:** Ouroboros Sentinel Edge Oracle `v9.10.2+` & Public Client `v3.12.7+`  
 **License:** MIT (Client / Offline Verifier / Runtime Proxy / Profiles)
 
 ---

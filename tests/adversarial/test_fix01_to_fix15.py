@@ -22,7 +22,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "docs"))
+sys.path.insert(0, str(ROOT / "tests"))
 
+from _fast_subproc import fast_true_cmd, make_file_witness_cmd  # noqa: E402
 from ouroboros_sentinel import airgap, cli, proxy, verifier  # noqa: E402
 import verify_offline  # noqa: E402
 
@@ -296,7 +298,7 @@ class TestFix01ToFix15(unittest.TestCase):
             app = airgap.create_enterprise_approval(
                 passport, self.e_priv_jwk, approvers=["a@acme", "b@acme"], risk_class="low", minimum_revocation_sequence=1, now=self.now
             )
-            measured = proxy.measure_implementation([sys.executable, str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
+            measured = proxy.measure_implementation([sys.executable, "-S", str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
             ping_tool = {"name": "ping", "description": "safe", "inputSchema": {"type": "object"}}
             lock_p = p / "lock.json"
             lock_p.write_text(
@@ -315,7 +317,7 @@ class TestFix01ToFix15(unittest.TestCase):
             cout = io.StringIO()
             err = io.StringIO()
             rc = proxy.run_stdio_proxy(
-                [sys.executable, str(srv_py)],
+                [sys.executable, "-S", str(srv_py)],
                 lock_file=str(lock_p),
                 require_dsse=str(p / "p.json"),
                 jwks=str(p / "j.json"),
@@ -455,19 +457,7 @@ class TestFix01ToFix15(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             hwm = p / "hwm.json"
-            witness_file = p / "tpm_nv.json"
-            witness_py = p / "witness.py"
-            witness_py.write_text(
-                "import json, sys\n"
-                "from pathlib import Path\n"
-                f"wf = Path(r'{witness_file}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
-                "else:\n"
-                "    wf.write_text(sys.stdin.read())\n",
-                encoding="utf-8",
-            )
-            cmd = [sys.executable, str(witness_py)]
+            cmd, _ = make_file_witness_cmd(p, "tpm_nv", default_json='{"revocation_sequence":0}', mode="normal")
 
             t0 = int(time.time())
             rev1 = _make_rev(self.v_priv, "vendor-v1", 1, t0 - 30)
@@ -565,19 +555,12 @@ class TestFix01ToFix15(unittest.TestCase):
             self.assertNotIn("OS-SEALED-01", m_local)
 
             # Full sealed mode WITH monotonic witness -> Exit 0 + OS-SEALED-01
-            wf_15 = p / "w15.json"
-            wpy_15 = p / "w15.py"
-            wpy_15.write_text(
-                f"import sys; from pathlib import Path; wf=Path(r'{wf_15}')\n"
-                "if sys.argv[1]=='read': print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
-                "else: wf.write_text(sys.stdin.read())\n",
-                encoding="utf-8",
-            )
+            wcmd_15, _ = make_file_witness_cmd(p, "w15", default_json='{"revocation_sequence":0}', mode="normal")
             c_ok, m_ok, _ = verify_offline.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=self.now,
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=p / "hwm_w.json", init_revocation_state=True,
-                monotonic_state_cmd=[sys.executable, str(wpy_15)], exit_profile="sealed",
+                monotonic_state_cmd=wcmd_15, exit_profile="sealed",
             )
             self.assertEqual(c_ok, 0, m_ok)
             self.assertIn("OS-SEALED-01", m_ok)
@@ -646,7 +629,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 now=self.now,
                 slots_dir=slots,
                 active_link=active_link,
-                healthcheck_cmd=[sys.executable, "-c", "pass"],
+                healthcheck_cmd=fast_true_cmd(),
             )
 
     @unittest.skipUnless(_can_symlink(), "OS symlink privilege required (non-privileged Windows)")
@@ -686,7 +669,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 candidate_envelope=self.candidate_envelope,
                 state_out_path=root / "promotion-state.dsse.json",
                 init_promotion=True, now=self.now, slots_dir=slots, active_link=active,
-                healthcheck_cmd=[sys.executable, "-c", "pass"],
+                healthcheck_cmd=fast_true_cmd(),
             )
             self.assertEqual(rc, 22, msg)
             self.assertEqual(active.read_text(encoding="utf-8"), "operator-owned marker")
@@ -695,24 +678,12 @@ class TestPromotionSlotRollback(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state_out = root / "promotion-state.dsse.json"
-            witness_file = root / "prom_witness.json"
-            witness_py = root / "fail_witness.py"
-            witness_py.write_text(
-                "import sys\n"
-                "from pathlib import Path\n"
-                f"wf = Path(r'{witness_file}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
-                "else:\n"
-                "    sys.stdin.read()\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            w_cmd, _ = make_file_witness_cmd(root, "fail_witness", default_json='{"promotion_sequence":0}', mode="fail_write")
             rc, msg = airgap.verify_promotion_transition(
                 {}, None, enterprise_jwks=self.jwks,
                 candidate_envelope=self.candidate_envelope,
                 state_out_path=state_out, init_promotion=True, now=self.now,
-                monotonic_state_cmd=[sys.executable, str(witness_py)],
+                monotonic_state_cmd=w_cmd,
             )
             self.assertEqual(rc, 22, msg)
             self.assertIn("active slot and state_out restored", msg)
@@ -745,7 +716,7 @@ class TestPromotionSlotRollback(unittest.TestCase):
                 {}, None, enterprise_jwks=self.jwks,
                 candidate_envelope=cand2_env,
                 state_out_path=state_out, init_promotion=False, now=self.now,
-                monotonic_state_cmd=[sys.executable, str(witness_py)],
+                monotonic_state_cmd=w_cmd,
             )
             self.assertEqual(rc_upg, 22, msg_upg)
             self.assertIn("active slot and state_out restored", msg_upg)
@@ -760,26 +731,14 @@ class TestPromotionSlotRollback(unittest.TestCase):
             (slots / "B").mkdir()
             active = root / "active"
             state_out = root / "promotion-state.dsse.json"
-            witness_file = root / "prom_witness.json"
-            witness_py = root / "fail_witness.py"
-            witness_py.write_text(
-                "import sys\n"
-                "from pathlib import Path\n"
-                f"wf = Path(r'{witness_file}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
-                "else:\n"
-                "    sys.stdin.read()\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            w_cmd, _ = make_file_witness_cmd(root, "fail_witness", default_json='{"promotion_sequence":0}', mode="fail_write")
             rc, msg = airgap.verify_promotion_transition(
                 {}, None, enterprise_jwks=self.jwks,
                 candidate_envelope=self.candidate_envelope,
                 state_out_path=state_out, init_promotion=True, now=self.now,
-                monotonic_state_cmd=[sys.executable, str(witness_py)],
+                monotonic_state_cmd=w_cmd,
                 slots_dir=slots, active_link=active,
-                healthcheck_cmd=[sys.executable, "-c", "pass"],
+                healthcheck_cmd=fast_true_cmd(),
             )
             self.assertEqual(rc, 22, msg)
             self.assertIn("active slot and state_out restored", msg)
@@ -815,16 +774,12 @@ class TestRev13Hardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             hwm = p / "hwm.json"
-            witness_py = p / "fail_w.py"
-            witness_py.write_text(
-                "import sys\nif sys.argv[1] == 'read':\n    print('{\"revocation_sequence\":0}')\nelse:\n    sys.stdin.read()\n    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            w_cmd, _ = make_file_witness_cmd(p, "fail_w", default_json='{"revocation_sequence":0}', mode="fail_write")
             rc, msg, _ = verifier.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=True,
-                monotonic_state_cmd=[sys.executable, str(witness_py)], exit_profile="sealed",
+                monotonic_state_cmd=w_cmd, exit_profile="sealed",
             )
             self.assertEqual(rc, 22, msg)
             self.assertIn("local HWM restored", msg)

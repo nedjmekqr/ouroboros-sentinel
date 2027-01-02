@@ -1526,7 +1526,7 @@ class SentinelFirewallState:
                     "approved_digest": app_digest,
                     "reason": qreason,
                     "quarantined_at": int(time.time()),
-                    "policy_version": "OS-SEALED-01/1.5",
+                    "policy_version": "OS-SEALED-01/1.6",
                     "reintegration_requires": "signed_enterprise_approval_or_operator_clear",
                 }
                 self.fatal_exit_code = 17

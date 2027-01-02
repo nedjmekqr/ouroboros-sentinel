@@ -22,7 +22,11 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from ouroboros_sentinel import airgap, cli, proxy, verifier
+_TESTS_DIR = Path(__file__).resolve().parents[1]
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _fast_subproc import make_file_witness_cmd  # noqa: E402
+from ouroboros_sentinel import airgap, cli, proxy, verifier  # noqa: E402
 
 
 def _gen_p256(kid: str):
@@ -136,14 +140,14 @@ class TestReauditP0P1(unittest.TestCase):
             p_pass, p_jwks, p_rev, p_ek, p_ea, p_hwm, _ = self._sealed_bundle_files(td_p, srv_dir)
             lock_p = td_p / "mcp-lock.json"
             # Bootstrap lock cleanly first
-            measured_impl = proxy.measure_implementation([sys.executable, str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
+            measured_impl = proxy.measure_implementation([sys.executable, "-S", str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
             st = proxy.SentinelFirewallState(lock_path=lock_p, update_lock=True, measured_implementation=measured_impl)
             st.inspect_tools_list([{"name": "safe", "description": "ok", "inputSchema": {"type": "object"}}])
             # Inject duplicate JSON key "id" trying to call unpinned rm_rf with AWS key
             cin = io.StringIO('{"jsonrpc":"2.0","id":1,"id":1,"method":"tools/call","params":{"name":"rm_rf","arguments":{"k":"AKIAIOSFODNN7EXAMPLE"}}}\n')
             cout = io.StringIO()
             rc = proxy.run_stdio_proxy(
-                [sys.executable, str(srv_py)],
+                [sys.executable, "-S", str(srv_py)],
                 lock_file=str(lock_p), pin_target=str(srv_dir), sealed=True,
                 require_dsse=str(p_pass), jwks=str(p_jwks), revocations=str(p_rev),
                 enterprise_key=str(p_ek), enterprise_approval=str(p_ea), revocation_state=str(p_hwm),
@@ -165,11 +169,11 @@ class TestReauditP0P1(unittest.TestCase):
             td_p2.mkdir()
             p_pass2, _, _, _, p_ea2, p_hwm2, _ = self._sealed_bundle_files(td_p2, srv_dir)
             lock_p2 = td_p2 / "mcp-lock.json"
-            measured_impl2 = proxy.measure_implementation([sys.executable, str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
+            measured_impl2 = proxy.measure_implementation([sys.executable, "-S", str(srv_py)], pin_target=str(srv_dir), reject_pyc=True, sealed=True)
             proxy.SentinelFirewallState(lock_path=lock_p2, update_lock=True, measured_implementation=measured_impl2).inspect_tools_list([{"name": "safe", "description": "ok", "inputSchema": {"type": "object"}}])
             cout2 = io.StringIO()
             rc2 = proxy.run_stdio_proxy(
-                [sys.executable, str(srv_py)],
+                [sys.executable, "-S", str(srv_py)],
                 lock_file=str(lock_p2), pin_target=str(srv_dir), sealed=True,
                 require_dsse=str(p_pass2), jwks=str(p_jwks), revocations=str(p_rev),
                 enterprise_key=str(p_ek), enterprise_approval=str(p_ea2), revocation_state=str(p_hwm2),
@@ -369,20 +373,14 @@ class TestReauditP0P1(unittest.TestCase):
             self.assertFalse(out.exists())
 
             # Full OS-SEALED-01 invocation succeeds and tags OS-SEALED-01
-            w_py = p / "w.py"
-            wf = p / "w.json"
-            w_py.write_text(
-                f"import sys; from pathlib import Path; wf=Path(r'{wf}')\n"
-                "if sys.argv[1]=='read': print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
-                "else: wf.write_text(sys.stdin.read())\n",
-                encoding="utf-8",
-            )
+            w_cmd, _ = make_file_witness_cmd(p, "w", default_json='{"revocation_sequence":0}', mode="normal")
+            w_str = " ".join(f'"{Path(tok).as_posix()}"' for tok in w_cmd)
             rc = cli.main([
                 "export-github-allowlist",
                 "--passport", str(p / "p.json"), "--jwks", str(p / "j.json"),
                 "--revocations", str(p / "rev.json"), "--enterprise-key", str(p / "ej.json"),
                 "--enterprise-approval", str(p / "ea.json"), "--revocation-state", str(p / "hwm.json"),
-                "--monotonic-state-cmd", f'"{Path(sys.executable).as_posix()}" "{w_py.as_posix()}"',
+                "--monotonic-state-cmd", w_str,
                 "--init-revocation-state", "--out", str(out),
             ])
             self.assertEqual(rc, 0)

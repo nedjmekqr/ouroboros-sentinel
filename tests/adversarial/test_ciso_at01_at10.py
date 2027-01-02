@@ -280,7 +280,7 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
             cin = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n')
             cout = io.StringIO()
             rc1 = proxy.run_stdio_proxy(
-                [sys.executable, str(srv_py)],
+                [sys.executable, "-S", str(srv_py)],
                 lock_file=str(lock_p),
                 pin_target=str(srv_dir),
                 sealed=False,
@@ -296,7 +296,7 @@ class TestCISOAcceptanceAT01ToAT10(unittest.TestCase):
                 encoding="utf-8",
             )
             rc2 = proxy.run_stdio_proxy(
-                [sys.executable, str(srv_py)],
+                [sys.executable, "-S", str(srv_py)],
                 lock_file=str(lock_p),
                 pin_target=str(srv_dir),
                 require_lock=True,

@@ -113,7 +113,16 @@ def _fsync_parent_dir(path: Path) -> None:
     try:
         os.fsync(dfd)
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+        ignored = (
+            errno.EINVAL,
+            errno.EBADF,
+            errno.EROFS,
+            errno.EACCES,
+            errno.EPERM,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        )
+        if exc.errno not in ignored:
             raise
     finally:
         os.close(dfd)

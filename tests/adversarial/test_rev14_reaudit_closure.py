@@ -21,7 +21,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "docs"))
+sys.path.insert(0, str(ROOT / "tests"))
 
+from _fast_subproc import make_file_witness_cmd  # noqa: E402
 from ouroboros_sentinel import airgap, cli, proxy, verifier  # noqa: E402
 import verify_offline  # noqa: E402
 
@@ -186,23 +188,12 @@ class TestRev14ReauditClosure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             hwm = p / "hwm.json"
-            wf = p / "hwm_witness.json"
-            w_py = p / "commit_then_err.py"
-            w_py.write_text(
-                "import sys\nfrom pathlib import Path\n"
-                f"wf = Path(r'{wf}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
-                "else:\n"
-                "    wf.write_text(sys.stdin.read())\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            w_cmd, _ = make_file_witness_cmd(p, "commit_then_err", default_json='{"revocation_sequence":0}', mode="commit_then_err")
             rc, msg, _ = verifier.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=True,
-                monotonic_state_cmd=[sys.executable, str(w_py)],
+                monotonic_state_cmd=w_cmd,
                 exit_profile="sealed", require_key_roles=True,
             )
             self.assertEqual(rc, 0, msg)
@@ -211,18 +202,7 @@ class TestRev14ReauditClosure(unittest.TestCase):
 
             # Same commit-then-error reconciliation for promotion state
             prom_state = p / "prom.dsse.json"
-            pwf = p / "prom_witness.json"
-            pw_py = p / "prom_commit_err.py"
-            pw_py.write_text(
-                "import sys\nfrom pathlib import Path\n"
-                f"wf = Path(r'{pwf}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"promotion_sequence\":0}')\n"
-                "else:\n"
-                "    wf.write_text(sys.stdin.read())\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            pw_cmd, _ = make_file_witness_cmd(p, "prom_commit_err", default_json='{"promotion_sequence":0}', mode="commit_then_err")
             cand = _dsse(self.e_priv, "ent-v1", {
                 "_type": "https://in-toto.io/Statement/v1",
                 "subject": [{"name": "slot:A", "digest": {"sha256": "a" * 64}}],
@@ -236,7 +216,7 @@ class TestRev14ReauditClosure(unittest.TestCase):
             rc_p, msg_p = airgap.verify_promotion_transition(
                 {}, None, enterprise_jwks=self.e_jwks, candidate_envelope=cand,
                 state_out_path=prom_state, init_promotion=True, now=self.now,
-                monotonic_state_cmd=[sys.executable, str(pw_py)], state_only=True,
+                monotonic_state_cmd=pw_cmd, state_only=True,
             )
             self.assertEqual(rc_p, 0, msg_p)
             self.assertTrue(prom_state.exists())
@@ -246,25 +226,12 @@ class TestRev14ReauditClosure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             hwm = p / "hwm.json"
-            wf = p / "hwm_w.json"
-            w_bad = p / "bad_w.py"
-            w_bad.write_text(
-                "import sys\nfrom pathlib import Path\n"
-                f"wf = Path(r'{wf}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    if wf.exists() and wf.read_text().strip() != '{\"revocation_sequence\":0}':\n"
-                "        sys.exit(1)\n"
-                "    print('{\"revocation_sequence\":0}')\n"
-                "else:\n"
-                "    wf.write_text(sys.stdin.read())\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
+            w_bad_cmd, wf_bad = make_file_witness_cmd(p, "bad_w", default_json='{"revocation_sequence":0}', mode="bad_read_after_commit")
             rc, msg, _ = verifier.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=True,
-                monotonic_state_cmd=[sys.executable, str(w_bad)],
+                monotonic_state_cmd=w_bad_cmd,
                 exit_profile="sealed",
             )
             self.assertEqual(rc, 22, msg)
@@ -272,21 +239,13 @@ class TestRev14ReauditClosure(unittest.TestCase):
             self.assertTrue(Path(f"{hwm}.recovery_required.json").exists())
 
             # Next invocation with healthy witness reconciles forward automatically
-            w_good = p / "good_w.py"
-            w_good.write_text(
-                "import sys\nfrom pathlib import Path\n"
-                f"wf = Path(r'{wf}')\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(wf.read_text() if wf.exists() else '{\"revocation_sequence\":0}')\n"
-                "else:\n"
-                "    wf.write_text(sys.stdin.read())\n",
-                encoding="utf-8",
-            )
+            w_good_cmd, wf_good = make_file_witness_cmd(p, "good_w", default_json='{"revocation_sequence":0}', mode="normal")
+            wf_good.write_text(wf_bad.read_text(encoding="utf-8"), encoding="utf-8")
             rc2, msg2, _ = verifier.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=False,
-                monotonic_state_cmd=[sys.executable, str(w_good)],
+                monotonic_state_cmd=w_good_cmd,
                 exit_profile="sealed",
             )
             self.assertEqual(rc2, 0, msg2)
@@ -317,17 +276,18 @@ class TestRev14ReauditClosure(unittest.TestCase):
                     "minimum_permitted_release_sequence": 6, "last_revocation_sequence": 1,
                 },
             })
-            w_py = p / "w5.py"
-            w_py.write_text(
-                "import json, sys\n"
-                "print(json.dumps({'promotion_sequence': 5, 'release_sequence': 10, 'approval_sequence': 5, "
-                "'minimum_permitted_release_sequence': 10, 'last_revocation_sequence': 1, 'used_break_glass_ids': []}))\n",
-                encoding="utf-8",
+            w5_cmd, _ = make_file_witness_cmd(
+                p, "w5",
+                default_json=json.dumps({
+                    "promotion_sequence": 5, "release_sequence": 10, "approval_sequence": 5,
+                    "minimum_permitted_release_sequence": 10, "last_revocation_sequence": 1, "used_break_glass_ids": [],
+                }),
+                mode="static_stdout",
             )
             rc, msg = airgap.verify_promotion_transition(
                 {}, None, enterprise_jwks=self.e_jwks, candidate_envelope=cand_s6,
                 current_envelope=cur_s4, state_out_path=state_out, now=self.now,
-                monotonic_state_cmd=[sys.executable, str(w_py)], state_only=True,
+                monotonic_state_cmd=w5_cmd, state_only=True,
             )
             self.assertEqual(rc, 15, msg)
 
@@ -335,18 +295,16 @@ class TestRev14ReauditClosure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             hwm = p / "hwm.json"
-            w_py = p / "w_bad_dig.py"
-            w_py.write_text(
-                "import json, sys\n"
-                "if sys.argv[1] == 'read':\n"
-                "    print(json.dumps({'revocation_sequence': 1, 'snapshot_digest': '0x' + 'f' * 64}))\n",
-                encoding="utf-8",
+            w_bad_dig, _ = make_file_witness_cmd(
+                p, "w_bad_dig",
+                default_json=json.dumps({"revocation_sequence": 1, "snapshot_digest": "0x" + "f" * 64}),
+                mode="static_stdout",
             )
             rc, msg, _ = verifier.verify_bundle(
                 self.passport, self.v_jwks, self.rev1, now=time.time(),
                 enterprise_jwks=self.e_jwks, enterprise_approval=self.approval,
                 revocation_state_path=hwm, init_revocation_state=True,
-                monotonic_state_cmd=[sys.executable, str(w_py)], exit_profile="sealed",
+                monotonic_state_cmd=w_bad_dig, exit_profile="sealed",
             )
             self.assertEqual(rc, 15, msg)
 

@@ -1,4 +1,4 @@
-"""Self-verification tests for Client v3.12.6 release provenance, Sigstore SLSA chain, and archive integrity."""
+"""Self-verification tests for Client v3.12.7 release provenance, Sigstore SLSA chain, and archive integrity."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ
 
 class TestReleaseProvenance(unittest.TestCase):
     def test_version_matches_3126(self) -> None:
-        self.assertEqual(CLIENT_VERSION, "3.12.6")
+        self.assertEqual(CLIENT_VERSION, "3.12.7")
 
     def test_archive_release_provenance_sigstore_and_wheel_equivalence_when_bundled(self) -> None:
         prov_path = REPO_ROOT / "RELEASE_PROVENANCE.json"
@@ -67,8 +67,8 @@ class TestReleaseProvenance(unittest.TestCase):
         prov = verifier.loads_strict(prov_path.read_text(encoding="utf-8"))
         prov_dsse = verifier.loads_strict(prov_dsse_path.read_text(encoding="utf-8"))
 
-        whl = rel_dir / "ouroboros_sentinel-3.12.6-py3-none-any.whl"
-        sdist = rel_dir / "ouroboros_sentinel-3.12.6.tar.gz"
+        whl = rel_dir / "ouroboros_sentinel-3.12.7-py3-none-any.whl"
+        sdist = rel_dir / "ouroboros_sentinel-3.12.7.tar.gz"
         slsa_path = rel_dir / "github_slsa_provenance.json"
         self.assertTrue(whl.is_file())
         self.assertTrue(sdist.is_file())
@@ -98,7 +98,7 @@ class TestReleaseProvenance(unittest.TestCase):
             x509.UniformResourceIdentifier
         )
         self.assertIn(
-            "https://github.com/nedjmekqr/ouroboros-sentinel/.github/workflows/publish-pypi.yml@refs/tags/v3.12.6",
+            "https://github.com/nedjmekqr/ouroboros-sentinel/.github/workflows/publish-pypi.yml@refs/tags/v3.12.7",
             san_uris,
         )
         oidc_issuer = leaf_cert.extensions.get_extension_for_oid(
@@ -120,7 +120,7 @@ class TestReleaseProvenance(unittest.TestCase):
 
         # 2. Extract release-manifest-jwks.json from the Sigstore-verified sdist and verify RELEASE_PROVENANCE.dsse.json
         with tarfile.open(sdist, "r:gz") as tf:
-            jwks_member = tf.getmember("ouroboros_sentinel-3.12.6/docs/release-manifest-jwks.json")
+            jwks_member = tf.getmember("ouroboros_sentinel-3.12.7/docs/release-manifest-jwks.json")
             jwks_f = tf.extractfile(jwks_member)
             assert jwks_f is not None
             sdist_jwks_bytes = jwks_f.read()
@@ -163,7 +163,7 @@ class TestReleaseProvenance(unittest.TestCase):
                 self.assertEqual(zf.read(rel), expected_bytes, f"Wheel mismatch on {rel}")
         with tarfile.open(sdist, "r:gz") as tf:
             for rel, expected_bytes in src_files.items():
-                member = tf.getmember(f"ouroboros_sentinel-3.12.6/src/{rel}")
+                member = tf.getmember(f"ouroboros_sentinel-3.12.7/src/{rel}")
                 f_obj = tf.extractfile(member)
                 assert f_obj is not None
                 self.assertEqual(f_obj.read(), expected_bytes, f"Sdist mismatch on {rel}")

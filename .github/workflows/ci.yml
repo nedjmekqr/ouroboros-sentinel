@@ -40,6 +40,20 @@ jobs:
         run: python -m pip install --upgrade pytest cryptography
       - name: Run full adversarial proxy & air-gapped DSSE verification suites (pytest)
         run: PYTHONPATH=src timeout 60 pytest -q
+      - name: Live OCI container UDS backend & healthcheck smoke test
+        run: |
+          docker build -t ouroboros-smoke:test .
+          docker run -d --name mcp-smoke --read-only --network none --tmpfs /run/mcp:rw,mode=0777 ouroboros-smoke:test --mcp --listen unix:///run/mcp/backend.sock
+          for i in $(seq 1 20); do
+            if docker exec mcp-smoke ouroboros-sentinel --healthcheck-uds /run/mcp/backend.sock; then
+              docker rm -f mcp-smoke
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs mcp-smoke || true
+          docker rm -f mcp-smoke || true
+          exit 1
 
   dogfood-marketplace-action:
     runs-on: ubuntu-latest

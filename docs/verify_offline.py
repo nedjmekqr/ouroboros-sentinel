@@ -55,7 +55,7 @@ import tempfile
 import time
 from typing import Any, Iterator
 
-CLIENT_VERSION = "3.12.6"
+CLIENT_VERSION = "3.12.7"
 
 try:
     from cryptography.hazmat.primitives import hashes as _crypto_hashes
@@ -116,7 +116,16 @@ def _fsync_parent_dir(path: Path) -> None:
     try:
         os.fsync(dfd)
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+        ignored = (
+            errno.EINVAL,
+            errno.EBADF,
+            errno.EROFS,
+            errno.EACCES,
+            errno.EPERM,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        )
+        if exc.errno not in ignored:
             raise
     finally:
         os.close(dfd)
