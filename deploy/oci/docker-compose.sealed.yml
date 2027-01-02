@@ -1,6 +1,6 @@
 services:
   ouroboros-proxy:
-    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
+    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:30992a9959be0b6c4e0ec3291bcedf320a1abf6c71b053e9864370bb72342481
     user: "10040:10040"
     network_mode: "none"
     read_only: true
@@ -43,7 +43,7 @@ services:
       - --quarantine-state
       - /var/lib/ouroboros/state/quarantine-state.json
       - --pin-target
-      - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:PENDING_GHCR_DIGEST
+      - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:30992a9959be0b6c4e0ec3291bcedf320a1abf6c71b053e9864370bb72342481
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
@@ -55,7 +55,7 @@ services:
       - mcp-uds:/run/mcp
 
   mcp-backend:
-    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:PENDING_GHCR_DIGEST
+    image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.5@sha256:30992a9959be0b6c4e0ec3291bcedf320a1abf6c71b053e9864370bb72342481
     user: "10041:10041"
     network_mode: "none"
     read_only: true
