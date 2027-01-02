@@ -15,7 +15,7 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: ouroboros-admission-gate
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.6@sha256:17caea5fcd6550d4c716bb504b8a2d15b781de799465134bb7ba893858706c89
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.7@sha256:4b7d75843a9a2fb8bbb8b7f9d9088bdc929d25247171fdcb30495d6066d90c1c
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -44,7 +44,7 @@ spec:
         - --monotonic-state-cmd
         - /usr/local/bin/ouroboros-tpm-witness
         - --expected-artifact-sha256
-        - 17caea5fcd6550d4c716bb504b8a2d15b781de799465134bb7ba893858706c89
+        - 4b7d75843a9a2fb8bbb8b7f9d9088bdc929d25247171fdcb30495d6066d90c1c
         - --sealed
       volumeMounts:
         - name: trust-material
@@ -57,7 +57,7 @@ spec:
           mountPath: /state
   containers:
     - name: ouroboros-proxy
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.6@sha256:17caea5fcd6550d4c716bb504b8a2d15b781de799465134bb7ba893858706c89
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.7@sha256:4b7d75843a9a2fb8bbb8b7f9d9088bdc929d25247171fdcb30495d6066d90c1c
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -99,7 +99,7 @@ spec:
         - --quarantine-state
         - /state/quarantine-state.json
         - --pin-target
-        - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:17caea5fcd6550d4c716bb504b8a2d15b781de799465134bb7ba893858706c89
+        - oci_image:ghcr.io/nedjmekqr/ouroboros-sentinel@sha256:4b7d75843a9a2fb8bbb8b7f9d9088bdc929d25247171fdcb30495d6066d90c1c
       ports:
         - containerPort: 8787
       volumeMounts:
@@ -117,7 +117,7 @@ spec:
         - name: mcp-uds
           mountPath: /run/mcp
     - name: mcp-server
-      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.6@sha256:17caea5fcd6550d4c716bb504b8a2d15b781de799465134bb7ba893858706c89
+      image: ghcr.io/nedjmekqr/ouroboros-sentinel:v3.12.7@sha256:4b7d75843a9a2fb8bbb8b7f9d9088bdc929d25247171fdcb30495d6066d90c1c
       command:
         - ouroboros-sentinel
         - --mcp
