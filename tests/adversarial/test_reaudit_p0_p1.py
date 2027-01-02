@@ -283,15 +283,18 @@ class TestReauditP0P1(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
             # Simulate frozen wall-clock while monotonic elapsed 120s -> Exit 19
+            from unittest import mock as _mock
             hwm_data = json.loads(hwm.read_text(encoding="utf-8"))
-            hwm_data["last_monotonic_sec"] = time.monotonic() - 120.0
+            base_mono = max(1.0, float(hwm_data.get("last_monotonic_sec") or 1.0))
+            hwm_data["last_monotonic_sec"] = base_mono
             hwm_data["max_observed_utc"] = float(self.now)
             hwm.write_text(json.dumps(hwm_data), encoding="utf-8")
-            rc_clk, msg_clk, _ = verifier.verify_bundle(
-                passport, self.v_jwks, self.rev_v2, now=self.now,
-                enterprise_jwks=self.e_jwks, enterprise_approval=app,
-                revocation_state_path=hwm, freshness_policy="sealed-72h", exit_profile="sealed",
-            )
+            with _mock.patch.object(verifier.time, "monotonic", return_value=base_mono + 120.0):
+                rc_clk, msg_clk, _ = verifier.verify_bundle(
+                    passport, self.v_jwks, self.rev_v2, now=self.now,
+                    enterprise_jwks=self.e_jwks, enterprise_approval=app,
+                    revocation_state_path=hwm, freshness_policy="sealed-72h", exit_profile="sealed",
+                )
             self.assertEqual(rc_clk, 19, msg_clk)
 
     def test_06_tree_git_symlink_and_wrapper_bans(self) -> None:
